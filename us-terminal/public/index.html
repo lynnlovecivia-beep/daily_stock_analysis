@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>US Equity Terminal · SPY / SPX / QQQ</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="top">
+        <div class="brand">
+          <span class="brand-mark">US</span>
+          <div>
+            <h1>Equity Terminal</h1>
+            <p class="sub">SPY · SPX · QQQ · VIX · Yahoo snapshot</p>
+          </div>
+        </div>
+        <div class="meta" id="meta">
+          <span id="status-dot" class="dot"></span>
+          <span id="status-text">loading…</span>
+        </div>
+      </header>
+
+      <section class="quotes" id="quotes" aria-live="polite"></section>
+
+      <section class="chart-panel">
+        <div class="chart-head">
+          <h2 id="chart-title">Daily close</h2>
+          <div class="tabs" id="symbol-tabs"></div>
+        </div>
+        <canvas id="chart" width="960" height="320" aria-label="price chart"></canvas>
+        <p class="hint" id="chart-hint"></p>
+      </section>
+
+      <section class="table-panel">
+        <h2>Recent daily bars</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Open</th>
+                <th>High</th>
+                <th>Low</th>
+                <th>Close</th>
+                <th>Volume</th>
+              </tr>
+            </thead>
+            <tbody id="bars-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <footer>
+        Local-only · reads <code>data/us_equity_pulse.json</code> · not for redistribution
+      </footer>
+    </div>
+    <script src="/app.js" type="module"></script>
+  </body>
+</html>
