@@ -327,6 +327,101 @@ function summarizeSource(quoteSources) {
   return [...set].sort().join('+');
 }
 
+const PRIMARY_QUOTE_KEYS = ['SPY', 'QQQ'];
+const INDEX_KEYS = ['SPX', 'VIX'];
+
+function isFreshQuote(q) {
+  return Boolean(q && !q.stale && q.price != null);
+}
+
+/** Finalize ok / partial / error — Finnhub SPY/QQQ success must never look like total Yahoo outage. */
+function finalizeStatus(payload, { lastErr, anyTriedFinnhub, anyTriedYahoo }) {
+  const freshPrimary = PRIMARY_QUOTE_KEYS.filter((k) => isFreshQuote(payload.symbols[k]));
+  const freshAny = Object.keys(payload.symbols).filter((k) => isFreshQuote(payload.symbols[k]));
+  const finnhubPrimary = freshPrimary.filter(
+    (k) => (payload.quoteSources[k] || payload.symbols[k]?.quoteSource) === 'finnhub'
+  );
+
+  const yahooBarsMissing = PRIMARY_QUOTE_KEYS.some(
+    (k) => isFreshQuote(payload.symbols[k]) && !(payload.bars[k]?.ohlcv?.length > 0)
+  );
+  const indicesMissing = INDEX_KEYS.filter((k) => !payload.symbols[k]);
+  const indicesStaleOnly = INDEX_KEYS.filter((k) => payload.symbols[k]?.stale);
+  const yahooDegraded =
+    yahooBarsMissing ||
+    indicesMissing.length > 0 ||
+    indicesStaleOnly.length > 0 ||
+    Object.values(payload.fetchErrors).some((e) => /yahoo:/i.test(String(e)));
+
+  payload.finnhubOk = finnhubPrimary.length > 0;
+  payload.yahooOk = freshAny.some(
+    (k) => (payload.quoteSources[k] || payload.symbols[k]?.quoteSource) === 'yahoo'
+  ) && !yahooBarsMissing && indicesMissing.length === 0;
+  payload.primaryQuotes = freshPrimary;
+  payload.statusLabel =
+    finnhubPrimary.length > 0
+      ? `${finnhubPrimary.join('/')} · Finnhub`
+      : freshPrimary.length > 0
+        ? `${freshPrimary.join('/')} · ${summarizeSource(
+            Object.fromEntries(freshPrimary.map((k) => [k, payload.quoteSources[k]]))
+          )}`
+        : null;
+
+  // Hard failure only when no usable primary quotes (fresh SPY/QQQ)
+  if (freshPrimary.length === 0) {
+    const classified = classifyFetchError(lastErr || new Error('all symbols failed'), {
+      triedFinnhub: anyTriedFinnhub,
+      triedYahoo: anyTriedYahoo,
+    });
+    const hasStale = Object.keys(payload.symbols).length > 0;
+    payload.status = 'error';
+    payload.ok = hasStale; // stale-only still barely usable
+    payload.partial = false;
+    payload.error = classified.error;
+    payload.errorDetail = classified.errorDetail;
+    payload.warning = null;
+    payload.warningZh = null;
+    payload.messageZh = classified.messageZh;
+    if (!hasStale) {
+      payload.ok = false;
+      log(`  ! ${classified.error}: ${classified.errorDetail}`);
+      log(`  ! ${classified.messageZh}`);
+    } else {
+      log(`  ! no fresh SPY/QQQ; serving stale · ${classified.error}`);
+    }
+    return;
+  }
+
+  // Success path: clear any hard-error fields even if Yahoo/index side failed
+  payload.error = null;
+  payload.errorDetail = null;
+
+  if (yahooDegraded) {
+    payload.status = 'partial';
+    payload.ok = true;
+    payload.partial = true;
+    payload.warning = 'yahoo_charts_or_indices_unavailable';
+    const bits = [];
+    if (yahooBarsMissing) bits.push('K线');
+    if (indicesMissing.length) bits.push(indicesMissing.join('/'));
+    if (indicesStaleOnly.length) bits.push(`${indicesStaleOnly.join('/')}(stale)`);
+    payload.warningZh =
+      `${payload.statusLabel || 'SPY/QQQ'} 报价正常。` +
+      `Yahoo 侧暂不可用（${bits.join('、') || 'charts/SPX/VIX'}）——国内常见 403；` +
+      `可稍后设 HTTPS_PROXY / YAHOO_CHART_BASE，不影响 Finnhub 报价。`;
+    payload.messageZh = payload.warningZh; // UI soft path; not a hard outage
+    log(`  ~ partial: ${payload.statusLabel} ok; Yahoo degraded (${bits.join(',') || 'yes'})`);
+    return;
+  }
+
+  payload.status = 'ok';
+  payload.ok = true;
+  payload.partial = false;
+  payload.warning = null;
+  payload.warningZh = null;
+  payload.messageZh = null;
+}
+
 async function runOnce() {
   const mode = HAS_FINNHUB
     ? `Finnhub primary (SPY/QQQ) + Yahoo bars/indices · ${FINNHUB_API_BASE}`
@@ -343,9 +438,17 @@ async function runOnce() {
     source: HAS_FINNHUB ? 'finnhub+yahoo' : 'yahoo',
     chartBase: YAHOO_CHART_BASE,
     finnhubConfigured: HAS_FINNHUB,
+    status: 'ok',
     ok: true,
+    partial: false,
+    finnhubOk: false,
+    yahooOk: false,
+    primaryQuotes: [],
+    statusLabel: null,
     error: null,
     errorDetail: null,
+    warning: null,
+    warningZh: null,
     messageZh: null,
     symbols: {},
     quoteSources: {},
@@ -361,8 +464,10 @@ async function runOnce() {
   for (const sym of SYMBOLS) {
     try {
       const data = await fetchSymbol(sym);
-      payload.symbols[sym.key] = data.quote;
-      payload.quoteSources[sym.key] = data.quote.quoteSource || null;
+      // Always stamp quoteSource on the symbol object
+      const quoteSource = data.quote.quoteSource || null;
+      payload.symbols[sym.key] = { ...data.quote, quoteSource };
+      payload.quoteSources[sym.key] = quoteSource;
       if (data.barsDaily) payload.bars[sym.key] = data.barsDaily;
       if (data.barsIntraday) payload.barsIntraday[sym.key] = data.barsIntraday;
       anyTriedFinnhub = anyTriedFinnhub || data.triedFinnhub;
@@ -372,9 +477,9 @@ async function runOnce() {
       }
       const px = data.quote.price;
       const chg = data.quote.changePct;
-      const src = data.quote.quoteSource || '?';
+      const src = quoteSource || '?';
       log(
-        `  ✓ ${sym.key} [${src}] ${px != null ? px.toFixed(2) : '—'} ` +
+        `  ✓ ${sym.key} [quoteSource=${src}] ${px != null ? px.toFixed(2) : '—'} ` +
           `(${chg != null ? (chg >= 0 ? '+' : '') + chg.toFixed(2) + '%' : 'n/a'}) · ` +
           `daily bars=${data.barsDaily?.ohlcv?.length ?? 0}`
       );
@@ -395,9 +500,14 @@ async function runOnce() {
     let carried = 0;
     for (const sym of SYMBOLS) {
       if (!payload.symbols[sym.key] && prev.symbols[sym.key]) {
-        payload.symbols[sym.key] = { ...prev.symbols[sym.key], stale: true };
-        payload.quoteSources[sym.key] =
-          payload.quoteSources[sym.key] || prev.quoteSources?.[sym.key] || prev.symbols[sym.key].quoteSource || null;
+        const quoteSource =
+          prev.quoteSources?.[sym.key] || prev.symbols[sym.key].quoteSource || null;
+        payload.symbols[sym.key] = {
+          ...prev.symbols[sym.key],
+          stale: true,
+          quoteSource,
+        };
+        payload.quoteSources[sym.key] = quoteSource;
         carried++;
       }
       if (!payload.bars[sym.key] && prev.bars?.[sym.key]) {
@@ -410,28 +520,13 @@ async function runOnce() {
     if (carried > 0) log(`  recycled ${carried} symbol(s) from previous snapshot`);
   }
 
-  const freshCount = Object.values(payload.symbols).filter((q) => q && !q.stale).length;
-  if (freshCount === 0) {
-    const classified = classifyFetchError(lastErr || new Error('all symbols failed'), {
-      triedFinnhub: anyTriedFinnhub,
-      triedYahoo: anyTriedYahoo,
-    });
-    payload.ok = Object.keys(payload.symbols).length > 0;
-    payload.error = classified.error;
-    payload.errorDetail = classified.errorDetail;
-    payload.messageZh = classified.messageZh;
-    if (Object.keys(payload.symbols).length === 0) {
-      payload.ok = false;
-      log(`  ! ${classified.error}: ${classified.errorDetail}`);
-      log(`  ! ${classified.messageZh}`);
-    } else {
-      log(`  ! no fresh quotes; serving stale snapshot · ${classified.error}`);
-    }
-  }
+  finalizeStatus(payload, { lastErr, anyTriedFinnhub, anyTriedYahoo });
 
   writeJsonAtomic(OUT, payload);
   const n = Object.keys(payload.symbols).length;
-  log(`Wrote ${OUT} (${n} symbols, source=${payload.source}, ok=${payload.ok})`);
+  log(
+    `Wrote ${OUT} (${n} symbols, status=${payload.status}, source=${payload.source}, ok=${payload.ok})`
+  );
   return payload;
 }
 
@@ -447,11 +542,15 @@ if (daemon) {
 } else {
   runOnce()
     .then((payload) => {
-      if (!payload.ok && Object.keys(payload.symbols).length === 0) {
+      if (payload.status === 'error' && !payload.primaryQuotes?.length) {
         console.error(
-          '[us-terminal] No quote data. Set FINNHUB_API_KEY in .env.local (recommended in CN) or fix Yahoo access. See messageZh / log.'
+          '[us-terminal] No SPY/QQQ quotes. Set FINNHUB_API_KEY in .env.local (recommended in CN) or fix Yahoo access. See messageZh / log.'
         );
         process.exitCode = 2;
+      } else if (payload.status === 'partial') {
+        console.log(
+          `[us-terminal] partial ok: ${payload.statusLabel || 'SPY/QQQ'} — Yahoo charts/indices degraded (not a total outage).`
+        );
       }
     })
     .catch((e) => {

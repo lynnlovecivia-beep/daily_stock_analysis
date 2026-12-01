@@ -35,14 +35,51 @@ function fmtDate(unixSec) {
   return new Date(unixSec * 1000).toISOString().slice(0, 10);
 }
 
-function showBanner(html) {
+function showBanner(html, kind = 'warn') {
   if (!html) {
     el.banner.classList.add('hidden');
+    el.banner.classList.remove('err', 'warn', 'ok');
     el.banner.innerHTML = '';
     return;
   }
-  el.banner.classList.remove('hidden');
+  el.banner.classList.remove('hidden', 'err', 'warn', 'ok');
+  el.banner.classList.add(kind === 'err' ? 'err' : kind === 'ok' ? 'ok' : 'warn');
   el.banner.innerHTML = html;
+}
+
+function isFreshQuote(q) {
+  return Boolean(q && !q.stale && q.price != null);
+}
+
+/** Hard outage only when SPY/QQQ have no fresh quotes — Finnhub-only success is OK/partial. */
+function resolveUiStatus(data) {
+  const symbols = data.symbols || {};
+  const freshPrimary = ['SPY', 'QQQ'].filter((k) => isFreshQuote(symbols[k]));
+  const finnhubPrimary = freshPrimary.filter(
+    (k) => (data.quoteSources?.[k] || symbols[k]?.quoteSource) === 'finnhub'
+  );
+
+  if (data.status === 'ok' || data.status === 'partial' || data.status === 'error') {
+    // Trust pulse status, but never hard-fail if fresh primary quotes exist
+    if (freshPrimary.length > 0 && data.status === 'error') {
+      return { level: 'partial', freshPrimary, finnhubPrimary };
+    }
+    return { level: data.status, freshPrimary, finnhubPrimary };
+  }
+
+  if (freshPrimary.length > 0) {
+    const partial =
+      data.partial ||
+      data.warning ||
+      ['SPX', 'VIX'].some((k) => !symbols[k] || symbols[k].stale) ||
+      freshPrimary.some((k) => !(data.bars?.[k]?.ohlcv?.length > 0));
+    return { level: partial ? 'partial' : 'ok', freshPrimary, finnhubPrimary };
+  }
+
+  if (data.ok === false || data.error) {
+    return { level: 'error', freshPrimary, finnhubPrimary };
+  }
+  return { level: 'ok', freshPrimary, finnhubPrimary };
 }
 
 function renderQuotes(symbols) {
@@ -185,30 +222,52 @@ function applyPulse(data) {
   state = data;
   const keys = Object.keys(data.symbols || {});
   const ts = data.timestamp ? new Date(data.timestamp).toLocaleString() : '—';
+  const { level, freshPrimary, finnhubPrimary } = resolveUiStatus(data);
+  const label =
+    data.statusLabel ||
+    (finnhubPrimary.length
+      ? `${finnhubPrimary.join('/')} · Finnhub`
+      : freshPrimary.length
+        ? `${freshPrimary.join('/')} · ${data.source || 'quote'}`
+        : data.source || '—');
 
-  if (data.ok === false || data.error) {
+  if (level === 'error') {
     el.statusDot.className = 'dot err';
     el.statusText.textContent = `${data.error || 'error'} · ${ts}`;
     showBanner(
-      `<strong>行情不可用 / 降级</strong><br>` +
-        `${data.messageZh || data.errorDetail || data.error || '行情拉取失败'}<br>` +
-        `国内推荐在 <code>us-terminal/.env.local</code> 设置 <code>FINNHUB_API_KEY</code>（勿贴到聊天；也可在 Cursor Dashboard Secrets 配置）。` +
-        `Yahoo 可选：<code>YAHOO_CHART_BASE</code> / <code>HTTPS_PROXY</code>。诊断：<code>npm run doctor</code>`
+      `<strong>行情不可用</strong><br>` +
+        `${data.messageZh || data.errorDetail || data.error || 'SPY/QQQ 均无可用报价'}<br>` +
+        `国内请在 <code>us-terminal/.env.local</code> 配置 <code>FINNHUB_API_KEY</code>（勿贴到聊天；或 Cursor Secrets），然后重启 <code>npm start</code>。` +
+        `诊断：<code>npm run doctor</code>`,
+      'err'
+    );
+  } else if (level === 'partial') {
+    el.statusDot.className = 'dot ok';
+    el.statusText.textContent = `partial · ${label} · ${ts}`;
+    showBanner(
+      `<strong>${label}</strong><br>` +
+        `${data.warningZh || data.messageZh || '主报价可用；Yahoo K 线 / SPX / VIX 暂不可用（国内常见 403）。'}<br>` +
+        `可选：<code>HTTPS_PROXY</code> 或 <code>YAHOO_CHART_BASE=https://query2.finance.yahoo.com</code>。不影响 Finnhub 报价。`,
+      'warn'
     );
   } else if (keys.some((k) => data.symbols[k]?.stale)) {
     el.statusDot.className = 'dot ok';
-    el.statusText.textContent = `stale · ${data.source || '—'} · ${ts}`;
+    el.statusText.textContent = `stale · ${label} · ${ts}`;
     showBanner(
-      `<strong>部分数据为上一帧（stale）</strong><br>本轮部分源失败，界面仍显示上次成功快照。`
+      `<strong>部分数据为上一帧（stale）</strong><br>本轮部分源失败，界面仍显示上次成功快照。`,
+      'warn'
     );
   } else {
     el.statusDot.className = 'dot ok';
-    el.statusText.textContent = `${data.source || '—'} · ${ts}`;
-    const noFh = data.finnhubConfigured === false;
-    const yahooOnlyHint =
-      noFh &&
-      `<strong>未配置 Finnhub</strong><br>国内 Yahoo 常 403。请在 <code>.env.local</code> 或 Cursor Secrets 设置 <code>FINNHUB_API_KEY</code>（不要粘贴到聊天）。`;
-    showBanner(yahooOnlyHint || '');
+    el.statusText.textContent = `${label} · ${ts}`;
+    if (data.finnhubConfigured === false) {
+      showBanner(
+        `<strong>未配置 Finnhub</strong><br>国内 Yahoo 常 403。请在 <code>.env.local</code> 或 Cursor Secrets 设置 <code>FINNHUB_API_KEY</code>（不要粘贴到聊天），然后重启终端。`,
+        'warn'
+      );
+    } else {
+      showBanner('');
+    }
   }
 
   renderQuotes(data.symbols || {});

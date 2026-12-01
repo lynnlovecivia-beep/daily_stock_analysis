@@ -79,11 +79,25 @@ async function main() {
   const snap = join(ROOT, 'data', 'us_equity_pulse.json');
   const data = readJsonSafe(snap);
   if (data?.symbols && Object.keys(data.symbols).length) {
+    const status = data.status || (data.ok === false ? 'error' : data.partial ? 'partial' : 'ok');
     ok(
-      `snapshot present (${Object.keys(data.symbols).join(', ')}) source=${data.source || '?'} ok=${data.ok !== false}`
+      `snapshot present (${Object.keys(data.symbols).join(', ')}) status=${status} source=${data.source || '?'} ok=${data.ok !== false}`
     );
+    if (data.statusLabel) info(`statusLabel: ${data.statusLabel}`);
     if (data.quoteSources) info(`quoteSources: ${JSON.stringify(data.quoteSources)}`);
-    if (data.error) info(`snapshot error: ${data.error} — ${data.messageZh || data.errorDetail}`);
+    for (const [k, q] of Object.entries(data.symbols)) {
+      info(
+        `${k}: quoteSource=${q.quoteSource || data.quoteSources?.[k] || '?'} price=${q.price ?? '—'} stale=${Boolean(q.stale)}`
+      );
+    }
+    if (data.finnhubOk) ok('snapshot finnhubOk=true (SPY/QQQ via Finnhub)');
+    else if (data.finnhubConfigured) info('snapshot finnhubOk=false (key configured but no fresh Finnhub quotes)');
+    if (data.warning) info(`snapshot warning: ${data.warning} — ${data.warningZh || data.messageZh || ''}`);
+    if (data.error && status === 'error') {
+      info(`snapshot error: ${data.error} — ${data.messageZh || data.errorDetail}`);
+    } else if (data.error) {
+      info(`ignoring legacy error field while status=${status}: ${data.error}`);
+    }
   } else if (existsSync(snap)) {
     bad('snapshot file exists but has no symbols (all quote sources failed)');
     if (data?.messageZh) info(data.messageZh);
@@ -100,7 +114,7 @@ async function main() {
   }
 
   if (FINNHUB_API_KEY) {
-    info(`probing Finnhub quote: ${FINNHUB_API_BASE}/quote?symbol=SPY&token=***`);
+    info('probing Finnhub quote: SPY (token hidden)');
     try {
       const res = await fetch(
         `${FINNHUB_API_BASE}/quote?symbol=SPY&token=${encodeURIComponent(FINNHUB_API_KEY)}`,
@@ -109,12 +123,12 @@ async function main() {
       if (res.ok) {
         const q = await res.json();
         if (q?.c != null && !(q.c === 0 && q.t === 0)) {
-          ok(`Finnhub reachable (SPY c=${q.c})`);
+          ok(`finnhub ok · SPY c=${q.c}`);
         } else {
           bad('Finnhub HTTP OK but empty quote — check plan/symbol');
         }
       } else {
-        bad(`Finnhub HTTP ${res.status}`);
+        bad(`Finnhub HTTP ${res.status} (key not printed)`);
       }
     } catch (err) {
       bad(`Finnhub unreachable: ${err.message}`);

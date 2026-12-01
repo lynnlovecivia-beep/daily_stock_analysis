@@ -114,12 +114,38 @@ footer {
   line-height: 1.45;
 }
 
+.banner.warn {
+  border-color: #5a3d1a;
+  background: linear-gradient(180deg, #2a2114, #1a160f);
+  color: #f0d9a8;
+}
+
+.banner.err {
+  border-color: #6a2a32;
+  background: linear-gradient(180deg, #2a1418, #1a0f12);
+  color: #f0c0c6;
+}
+
+.banner.ok {
+  border-color: #1a4a34;
+  background: linear-gradient(180deg, #142a21, #0f1a16);
+  color: #c8f0d9;
+}
+
 .banner.hidden {
   display: none;
 }
 
 .banner strong {
   color: var(--warn);
+}
+
+.banner.err strong {
+  color: var(--down);
+}
+
+.banner.ok strong {
+  color: var(--up);
 }
 
 .banner code {
