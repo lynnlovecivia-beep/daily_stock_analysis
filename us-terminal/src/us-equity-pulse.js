@@ -23,6 +23,8 @@ import {
   recordQuoteSample,
   seedDailyBars,
   loadHistoryBars,
+  ensureSeededHistory,
+  barsFromQuoteFallback,
   updateSpxSpyRatio,
   readSpxSpyRatio,
 } from './history.js';
@@ -32,6 +34,7 @@ const ROOT = join(__dirname, '..');
 const OUT = join(ROOT, 'data', 'us_equity_pulse.json');
 const LOG = join(ROOT, 'data', 'us-equity-pulse.log');
 const HISTORY_DIR = join(ROOT, 'data', 'history');
+const SEED_DIR = join(ROOT, 'seed');
 const RATIO_PATH = join(ROOT, 'data', 'spx_spy_ratio.json');
 const log = mkLogger(LOG);
 
@@ -469,15 +472,27 @@ async function fetchYahooBarsBundle(sym) {
   };
 }
 
+function pickBestBars(candidates) {
+  let best = null;
+  for (const c of candidates) {
+    if (!c?.ohlcv?.length) continue;
+    if (!best || c.ohlcv.length > best.ohlcv.length) best = c;
+  }
+  return best;
+}
+
 async function resolveBars(sym, quote, { probeYahoo = true } = {}) {
   const errors = [];
 
-  // Fast path: always refresh local history from current quote first
+  // 0) Always bootstrap committed seed + merge live quote into local history
+  ensureSeededHistory(HISTORY_DIR, SEED_DIR, sym.key);
   let local = null;
   if (quote) {
     local = recordQuoteSample(HISTORY_DIR, sym.key, quote);
   }
   if (!local) local = loadHistoryBars(HISTORY_DIR, sym.key);
+  // Re-ensure after quote sample so seed+today merge is complete
+  const seeded = ensureSeededHistory(HISTORY_DIR, SEED_DIR, sym.key);
 
   // 1) Yahoo (optional — skipped most Finnhub ticks because CN timeouts stall refresh)
   if (probeYahoo) {
@@ -510,7 +525,7 @@ async function resolveBars(sym, quote, { probeYahoo = true } = {}) {
     }
   }
 
-  // 3) Stooq / FRED only on probe ticks (network + optional keys)
+  // 3) Stooq / FRED on probe ticks (optional keys / may 403 without)
   if (probeYahoo && sym.stooq) {
     try {
       const s = await fetchStooqDaily(sym.stooq);
@@ -543,21 +558,25 @@ async function resolveBars(sym, quote, { probeYahoo = true } = {}) {
     }
   }
 
-  // 4) Local history + synthetic (always available for Finnhub quote ticks)
-  if (local?.barsDaily?.ohlcv?.length) {
+  // 4) Seeded local history / quote fallback — must never leave SPY/QQQ chart empty
+  const bestDaily = pickBestBars([
+    seeded?.barsDaily,
+    local?.barsDaily,
+    loadHistoryBars(HISTORY_DIR, sym.key)?.barsDaily,
+    barsFromQuoteFallback(quote),
+    syntheticBarsFromQuote(quote),
+  ]);
+  const bestIntra =
+    seeded?.barsIntraday?.ohlcv?.length
+      ? seeded.barsIntraday
+      : local?.barsIntraday?.ohlcv?.length
+        ? local.barsIntraday
+        : null;
+
+  if (bestDaily) {
     return {
-      barsDaily: local.barsDaily,
-      barsIntraday: local.barsIntraday,
-      quoteFromChart: null,
-      triedYahoo: probeYahoo,
-      partialErrors: errors,
-    };
-  }
-  const synth = syntheticBarsFromQuote(quote);
-  if (synth) {
-    return {
-      barsDaily: synth,
-      barsIntraday: null,
+      barsDaily: bestDaily,
+      barsIntraday: bestIntra,
       quoteFromChart: null,
       triedYahoo: probeYahoo,
       partialErrors: errors,
@@ -690,17 +709,18 @@ async function fetchSymbol(sym, ctx = {}) {
   }
 
   const hist = recordQuoteSample(HISTORY_DIR, sym.key, quote);
-  if (hist) {
-    if (!barsDaily?.ohlcv?.length) barsDaily = hist.barsDaily;
-    else if (
-      hist.barsDaily.ohlcv.length > (barsDaily.ohlcv?.length || 0) &&
-      barsDaily.source === 'quote-synthetic'
-    ) {
-      barsDaily = hist.barsDaily;
-    }
-    if (!barsIntraday?.ohlcv?.length && hist.barsIntraday?.ohlcv?.length) {
-      barsIntraday = hist.barsIntraday;
-    }
+  const seeded = ensureSeededHistory(HISTORY_DIR, SEED_DIR, sym.key);
+  barsDaily = pickBestBars([
+    barsDaily,
+    seeded?.barsDaily,
+    hist?.barsDaily,
+    barsFromQuoteFallback(quote),
+    syntheticBarsFromQuote(quote),
+  ]);
+  if (!barsIntraday?.ohlcv?.length && seeded?.barsIntraday?.ohlcv?.length) {
+    barsIntraday = seeded.barsIntraday;
+  } else if (!barsIntraday?.ohlcv?.length && hist?.barsIntraday?.ohlcv?.length) {
+    barsIntraday = hist.barsIntraday;
   }
 
   quote = {
@@ -827,6 +847,14 @@ async function runOnce() {
     ? `Finnhub primary + multi-fallback · poll=${pollMs()}ms`
     : `Yahoo/multi-fallback · poll=${pollMs()}ms`;
   log(`Fetching US equity pulse (${mode})…`);
+
+  // Bootstrap charts from committed seed so CN (Yahoo 403) never starts empty
+  for (const sym of SYMBOLS) {
+    const seeded = ensureSeededHistory(HISTORY_DIR, SEED_DIR, sym.key);
+    if (seeded?.barsDaily?.ohlcv?.length) {
+      log(`  seed ${sym.key}: ${seeded.barsDaily.ohlcv.length} daily bars (${seeded.barsDaily.source})`);
+    }
+  }
 
   const prev = readJsonSafe(OUT);
   const pulseSeq = (prev?.pulseSeq || 0) + 1;
@@ -957,6 +985,27 @@ async function runOnce() {
       }
     }
     if (carried > 0) log(`  recycled ${carried} symbol(s) from previous snapshot`);
+  }
+
+  // Guarantee SPY/QQQ(/SPX) charts are never empty in the snapshot
+  for (const key of ['SPY', 'QQQ', 'SPX', 'VIX']) {
+    const n = payload.bars[key]?.ohlcv?.length || 0;
+    if (n >= 2) continue;
+    const seeded = ensureSeededHistory(HISTORY_DIR, SEED_DIR, key);
+    const q = payload.symbols[key];
+    const fallback = pickBestBars([
+      seeded?.barsDaily,
+      barsFromQuoteFallback(q),
+      syntheticBarsFromQuote(q),
+      payload.bars[key],
+    ]);
+    if (fallback?.ohlcv?.length) {
+      payload.bars[key] = fallback;
+      if (!payload.barsIntraday[key] && seeded?.barsIntraday?.ohlcv?.length) {
+        payload.barsIntraday[key] = seeded.barsIntraday;
+      }
+      log(`  chart-fill ${key}: ${fallback.ohlcv.length} bars (${fallback.source})`);
+    }
   }
 
   finalizeStatus(payload, { lastErr, anyTriedFinnhub, anyTriedYahoo });

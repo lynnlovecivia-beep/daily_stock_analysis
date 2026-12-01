@@ -1,6 +1,7 @@
 /**
  * Local quote → OHLCV history so charts work when Yahoo/Finnhub candles unavailable.
  * Stores under data/history/{SYM}.json — never logs secrets.
+ * Bootstraps from committed us-terminal/seed/{SYM}.json when history is thin.
  */
 
 import { join } from 'path';
@@ -8,6 +9,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from '
 
 const MAX_SAMPLES = 8_000;
 const MAX_DAILY = 400;
+const MIN_SEED_DAYS = 30;
 
 function atomicWrite(path, data) {
   mkdirSync(dirnameSafe(path), { recursive: true });
@@ -126,6 +128,84 @@ export function loadHistoryBars(historyDir, symbolKey) {
   const state = readJson(path, null);
   if (!state) return null;
   return barsFromHistoryState(state);
+}
+
+/**
+ * Ensure history has enough daily bars by merging committed seed/{SYM}.json once.
+ * seedDir should be us-terminal/seed (tracked in git; not under ignored data/).
+ */
+export function ensureSeededHistory(historyDir, seedDir, symbolKey) {
+  mkdirSync(historyDir, { recursive: true });
+  const histPath = join(historyDir, `${symbolKey}.json`);
+  const state = readJson(histPath, { samples: [], daily: {} });
+  const dayCount = Object.keys(state.daily || {}).length;
+  if (dayCount >= MIN_SEED_DAYS) {
+    return barsFromHistoryState(state);
+  }
+
+  const seedPath = join(seedDir, `${symbolKey}.json`);
+  const seed = readJson(seedPath, null);
+  const ohlcv = seed?.ohlcv;
+  if (!Array.isArray(ohlcv) || !ohlcv.length) {
+    return dayCount ? barsFromHistoryState(state) : null;
+  }
+
+  let merged = 0;
+  for (const b of ohlcv) {
+    if (b?.t == null || b.c == null) continue;
+    const dk = dayKey(b.t);
+    // Don't overwrite a newer live daily bar for today if present
+    if (state.daily[dk] && state.daily[dk].c != null) continue;
+    state.daily[dk] = {
+      t: b.t,
+      o: b.o ?? b.c,
+      h: b.h ?? b.c,
+      l: b.l ?? b.c,
+      c: b.c,
+      v: b.v ?? null,
+    };
+    merged++;
+  }
+  // Prune
+  const days = Object.keys(state.daily).sort();
+  if (days.length > MAX_DAILY) {
+    for (const k of days.slice(0, days.length - MAX_DAILY)) delete state.daily[k];
+  }
+  atomicWrite(histPath, state);
+  const bars = barsFromHistoryState(state);
+  if (bars?.barsDaily) {
+    bars.barsDaily.source = merged ? 'seed+local' : bars.barsDaily.source;
+  }
+  return bars;
+}
+
+/** Build at least a 2-point daily series from a live quote so charts never stay empty. */
+export function barsFromQuoteFallback(quote) {
+  if (!quote || quote.price == null) return null;
+  const t =
+    typeof quote.asOf === 'number' && quote.asOf > 1e9
+      ? quote.asOf
+      : Math.floor(Date.now() / 1000);
+  const ohlcv = [];
+  if (quote.prevClose != null) {
+    ohlcv.push({
+      t: t - 86400,
+      o: quote.prevClose,
+      h: quote.prevClose,
+      l: quote.prevClose,
+      c: quote.prevClose,
+      v: null,
+    });
+  }
+  ohlcv.push({
+    t,
+    o: quote.open ?? quote.price,
+    h: quote.high ?? quote.price,
+    l: quote.low ?? quote.price,
+    c: quote.price,
+    v: quote.volume ?? null,
+  });
+  return { interval: '1d', source: 'quote-fallback', ohlcv };
 }
 
 function barsFromHistoryState(state) {

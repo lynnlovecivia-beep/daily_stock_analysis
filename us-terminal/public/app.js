@@ -140,6 +140,39 @@ function renderTabs() {
   });
 }
 
+function barsForActive() {
+  const barMeta = state?.bars?.[active] || {};
+  let bars = barMeta.ohlcv || [];
+  let barSrc = barMeta.source || '—';
+  if (bars.length) return { bars, barSrc, interval: barMeta.interval || '1d' };
+
+  // Fallback: intraday samples
+  const intra = state?.barsIntraday?.[active] || {};
+  if (intra.ohlcv?.length) {
+    return { bars: intra.ohlcv, barSrc: intra.source || 'intraday', interval: intra.interval || 'sample' };
+  }
+
+  // Last resort: synthesize from live quote so UI never shows empty when price exists
+  const q = state?.symbols?.[active];
+  if (q?.price != null) {
+    const t = q.asOf || Math.floor(Date.now() / 1000);
+    const synth = [];
+    if (q.prevClose != null) {
+      synth.push({ t: t - 86400, o: q.prevClose, h: q.prevClose, l: q.prevClose, c: q.prevClose, v: null });
+    }
+    synth.push({
+      t,
+      o: q.open ?? q.price,
+      h: q.high ?? q.price,
+      l: q.low ?? q.price,
+      c: q.price,
+      v: q.volume ?? null,
+    });
+    return { bars: synth, barSrc: 'quote-fallback', interval: '1d' };
+  }
+  return { bars: [], barSrc: '—', interval: '1d' };
+}
+
 function renderChart() {
   const canvas = el.chart;
   const ctx = canvas.getContext('2d');
@@ -151,16 +184,14 @@ function renderChart() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, cssW, cssH);
 
-  const barMeta = state?.bars?.[active] || {};
-  const bars = barMeta.ohlcv || [];
-  const barSrc = barMeta.source || '—';
-  el.chartTitle.textContent = `${active || '—'} · daily close · ${barSrc}`;
+  const { bars, barSrc, interval } = barsForActive();
+  el.chartTitle.textContent = `${active || '—'} · ${interval === '1d' ? 'daily close' : interval} · ${barSrc}`;
   if (!bars.length) {
     el.chartHint.textContent =
-      '暂无 K 线。Finnhub 免费档通常无 candle；将用本地报价历史逐步积累，或配置 FRED/STOOQ/Yahoo 代理。';
+      '暂无 K 线。请确认已 git pull 含 seed/ 的分支并重启 npm start；或配置 FRED/STOOQ/Yahoo 代理。';
     ctx.fillStyle = '#8fa0b8';
     ctx.font = '14px sans-serif';
-    ctx.fillText('No chart data yet — waiting for history seed', 20, 40);
+    ctx.fillText('No chart data — missing seed/history', 20, 40);
     return;
   }
 
@@ -205,7 +236,7 @@ function renderChart() {
 }
 
 function renderTable() {
-  const bars = state?.bars?.[active]?.ohlcv || [];
+  const { bars } = barsForActive();
   const rows = bars.slice(-12).reverse();
   el.barsBody.innerHTML = rows
     .map(

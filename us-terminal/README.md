@@ -76,7 +76,9 @@ npm install && npm start
 |------|------|
 | SPY/QQQ quote | Finnhub |
 | SPX quote | Yahoo → FRED → Stooq → **spy-proxy** (SPY × learned/default ratio ≈10) |
-| Daily bars | Yahoo → Finnhub candle (often paid) → Stooq/FRED → **local-history** / synthetic |
+| Daily bars | **`seed/` (~1y committed)** → local-history + live quote → Yahoo/Stooq/FRED when available |
+
+After `npm start`, SPY/QQQ charts should show ~250 daily bars immediately (even offline Yahoo).
 
 ## Checklist
 

@@ -90,10 +90,18 @@ async function main() {
     if (data.quoteSources) info(`quoteSources: ${JSON.stringify(data.quoteSources)}`);
     for (const [k, q] of Object.entries(data.symbols)) {
       const bars = data.bars?.[k];
+      const n = bars?.ohlcv?.length ?? 0;
       info(
-        `${k}: quoteSource=${q.quoteSource || data.quoteSources?.[k] || '?'} price=${q.price ?? '—'} stale=${Boolean(q.stale)} bars=${bars?.ohlcv?.length ?? 0}(${bars?.source || '—'})`
+        `${k}: quoteSource=${q.quoteSource || data.quoteSources?.[k] || '?'} price=${q.price ?? '—'} stale=${Boolean(q.stale)} bars=${n}(${bars?.source || '—'})`
       );
+      if (['SPY', 'QQQ', 'SPX'].includes(k)) {
+        if (n >= 30) ok(`${k} chart bars ok (${n})`);
+        else bad(`${k} chart bars thin (${n}) — need seed/ or FRED/STOOQ/Yahoo`);
+      }
     }
+    const seedSpy = join(ROOT, 'seed', 'SPY.json');
+    if (existsSync(seedSpy)) ok('seed/SPY.json present (offline chart bootstrap)');
+    else bad('seed/SPY.json missing — pull latest PR branch');
     if (data.finnhubOk) ok('finnhub ok · snapshot has fresh SPY/QQQ via Finnhub');
     else if (data.finnhubConfigured) info('snapshot finnhubOk=false (key configured but no fresh Finnhub quotes)');
     if (data.symbols?.SPX) {
