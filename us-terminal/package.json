@@ -1,0 +1,21 @@
+{
+  "name": "us-equity-terminal",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Self-hosted US equity terminal for SPY / SPX / QQQ (Finnhub quotes + Yahoo bars → JSON → Express)",
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "pulse": "node src/us-equity-pulse.js",
+    "pulse:daemon": "node src/us-equity-pulse.js --daemon",
+    "server": "node src/server.js",
+    "start": "node src/start.js",
+    "once": "node src/us-equity-pulse.js && node src/server.js",
+    "doctor": "node src/doctor.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  }
+}
