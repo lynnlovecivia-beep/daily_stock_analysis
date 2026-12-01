@@ -4,6 +4,10 @@
 *.env
 *.env.local
 .env.*.local
+# Allow committed templates (no secrets)
+!.env.example
+!.env.*.example
+!.env.local.example
 
 # 测试文件（可能包含敏感配置）
 test_*.py

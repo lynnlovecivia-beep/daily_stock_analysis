@@ -2,7 +2,7 @@
   "name": "us-equity-terminal",
   "version": "0.1.0",
   "private": true,
-  "description": "Self-hosted US equity terminal for SPY / SPX / QQQ (Yahoo → JSON → Express)",
+  "description": "Self-hosted US equity terminal for SPY / SPX / QQQ (Finnhub quotes + Yahoo bars → JSON → Express)",
   "type": "module",
   "engines": {
     "node": ">=18"

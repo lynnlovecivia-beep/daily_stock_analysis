@@ -7,11 +7,16 @@ import { spawn } from 'child_process';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { existsSync } from 'fs';
+import { loadEnvFiles } from './lib.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, '..');
 const IS_WIN = process.platform === 'win32';
+
+loadEnvFiles(ROOT);
+
 const PORT = process.env.PORT || '3847';
+const hasFinnhub = Boolean((process.env.FINNHUB_API_KEY || '').trim());
 
 function die(msg, code = 1) {
   console.error(`[us-terminal] ${msg}`);
@@ -37,6 +42,11 @@ console.log('');
 console.log('══════════════════════════════════════════════');
 console.log('  US Equity Terminal');
 console.log(`  Open:  http://127.0.0.1:${PORT}`);
+console.log(
+  hasFinnhub
+    ? '  Quotes: Finnhub primary (SPY/QQQ) · Yahoo for SPX/VIX/bars'
+    : '  Quotes: Yahoo (set FINNHUB_API_KEY in .env.local for CN)'
+);
 console.log('  Keep this window open. Ctrl+C to stop.');
 console.log('══════════════════════════════════════════════');
 console.log('');
@@ -107,10 +117,10 @@ pulseDaemon.on('exit', (code, signal) => {
   // Daemon may exit(0) never in --daemon mode; non-zero = real failure
   if (code !== 0 && code != null) {
     console.error(
-      `[us-terminal] Yahoo pulse daemon exited (code=${code}). UI stays up; data may be stale/empty.`
+      `[us-terminal] pulse daemon exited (code=${code}). UI stays up; data may be stale/empty.`
     );
     console.error(
-      '  If Yahoo is blocked (CN networks): set YAHOO_CHART_BASE or HTTPS_PROXY — see README.'
+      '  CN tip: set FINNHUB_API_KEY in .env.local (or Cursor secret). Yahoo optional via proxy — see README.'
     );
   }
 });

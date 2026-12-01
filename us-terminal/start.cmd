@@ -45,7 +45,8 @@ echo.
 echo 启动后请在浏览器打开:  http://127.0.0.1:%PORT%
 echo （Windows 建议用 127.0.0.1，不要只靠 localhost）
 echo 保持本窗口开启；关闭窗口即停止服务。
-echo 若页面一直空白/连不上：先看本窗口是否有 Port already in use / Yahoo 报错。
+echo 若页面一直空白/连不上：先看本窗口是否有 Port already in use / 行情报错。
+echo 国内推荐：复制 .env.local.example 为 .env.local 并填写 FINNHUB_API_KEY（勿提交、勿贴聊天）。
 echo.
 
 call npm.cmd start

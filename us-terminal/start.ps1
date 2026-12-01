@@ -34,6 +34,9 @@ if (-not $env:PORT) { $env:PORT = '3847' }
 Write-Host ''
 Write-Host "启动后请打开:  http://127.0.0.1:$($env:PORT)" -ForegroundColor Green
 Write-Host '（Windows 建议用 127.0.0.1；保持本窗口开启）'
+if (-not $env:FINNHUB_API_KEY) {
+  Write-Host '国内推荐: 复制 .env.local.example 为 .env.local 并设置 FINNHUB_API_KEY（勿提交、勿贴聊天）' -ForegroundColor Yellow
+}
 Write-Host ''
 
 npm.cmd start

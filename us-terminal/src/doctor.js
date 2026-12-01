@@ -5,12 +5,19 @@ import { createConnection } from 'net';
 import { existsSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
-import { readJsonSafe } from './lib.js';
+import { readJsonSafe, loadEnvFiles } from './lib.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, '..');
+loadEnvFiles(ROOT);
+
 const PORT = Number(process.env.PORT || 3847);
 const BASE = (process.env.YAHOO_CHART_BASE || 'https://query1.finance.yahoo.com').replace(
+  /\/$/,
+  ''
+);
+const FINNHUB_API_KEY = (process.env.FINNHUB_API_KEY || '').trim();
+const FINNHUB_API_BASE = (process.env.FINNHUB_API_BASE || 'https://finnhub.io/api/v1').replace(
   /\/$/,
   ''
 );
@@ -58,13 +65,27 @@ async function main() {
   if (existsSync(join(ROOT, 'node_modules', 'express'))) ok('express installed');
   else bad('node_modules missing — run: npm install');
 
+  if (existsSync(join(ROOT, '.env.local'))) ok('.env.local present (keys not printed)');
+  else if (existsSync(join(ROOT, '.env'))) ok('.env present (keys not printed)');
+  else info('no .env.local — create from .env.local.example for FINNHUB_API_KEY');
+
+  if (FINNHUB_API_KEY) ok('FINNHUB_API_KEY is set (value hidden)');
+  else {
+    bad('FINNHUB_API_KEY not set');
+    info('CN 推荐：在 Cursor Dashboard → Secrets 或 us-terminal/.env.local 配置（勿粘贴到聊天）');
+    info('  注册免费 key: https://finnhub.io/register');
+  }
+
   const snap = join(ROOT, 'data', 'us_equity_pulse.json');
   const data = readJsonSafe(snap);
   if (data?.symbols && Object.keys(data.symbols).length) {
-    ok(`snapshot present (${Object.keys(data.symbols).join(', ')}) ok=${data.ok !== false}`);
+    ok(
+      `snapshot present (${Object.keys(data.symbols).join(', ')}) source=${data.source || '?'} ok=${data.ok !== false}`
+    );
+    if (data.quoteSources) info(`quoteSources: ${JSON.stringify(data.quoteSources)}`);
     if (data.error) info(`snapshot error: ${data.error} — ${data.messageZh || data.errorDetail}`);
   } else if (existsSync(snap)) {
-    bad('snapshot file exists but has no symbols (Yahoo likely blocked/failed)');
+    bad('snapshot file exists but has no symbols (all quote sources failed)');
     if (data?.messageZh) info(data.messageZh);
   } else {
     info('no snapshot yet — normal before first successful pulse');
@@ -78,6 +99,28 @@ async function main() {
     info('If you opened localhost and it failed, retry http://127.0.0.1:' + PORT);
   }
 
+  if (FINNHUB_API_KEY) {
+    info(`probing Finnhub quote: ${FINNHUB_API_BASE}/quote?symbol=SPY&token=***`);
+    try {
+      const res = await fetch(
+        `${FINNHUB_API_BASE}/quote?symbol=SPY&token=${encodeURIComponent(FINNHUB_API_KEY)}`,
+        { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(10_000) }
+      );
+      if (res.ok) {
+        const q = await res.json();
+        if (q?.c != null && !(q.c === 0 && q.t === 0)) {
+          ok(`Finnhub reachable (SPY c=${q.c})`);
+        } else {
+          bad('Finnhub HTTP OK but empty quote — check plan/symbol');
+        }
+      } else {
+        bad(`Finnhub HTTP ${res.status}`);
+      }
+    } catch (err) {
+      bad(`Finnhub unreachable: ${err.message}`);
+    }
+  }
+
   info(`probing Yahoo chart: ${BASE}/v8/finance/chart/SPY?range=1d&interval=1d`);
   try {
     const res = await fetch(`${BASE}/v8/finance/chart/SPY?range=1d&interval=1d`, {
@@ -85,11 +128,10 @@ async function main() {
       signal: AbortSignal.timeout(10_000),
     });
     if (res.ok) ok(`Yahoo reachable (HTTP ${res.status})`);
-    else bad(`Yahoo HTTP ${res.status}`);
+    else bad(`Yahoo HTTP ${res.status} — SPY/QQQ quotes can still use Finnhub; SPX/VIX/bars need Yahoo or proxy`);
   } catch (err) {
     bad(`Yahoo unreachable: ${err.message}`);
-    info('CN workaround: set HTTPS_PROXY to your proxy, or try:');
-    info('  set YAHOO_CHART_BASE=https://query2.finance.yahoo.com');
+    info('CN: prefer FINNHUB_API_KEY for SPY/QQQ; for SPX/VIX/bars set HTTPS_PROXY or YAHOO_CHART_BASE=query2');
   }
 
   console.log('');

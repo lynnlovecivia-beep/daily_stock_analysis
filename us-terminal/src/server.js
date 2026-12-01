@@ -65,7 +65,8 @@ app.get('/api/status', (_req, res) => {
     snapshot: snapshotStatus(),
     tips: [
       'Open http://127.0.0.1:' + PORT + ' (prefer 127.0.0.1 over localhost on Windows)',
-      'If Yahoo is blocked (common in CN), set YAHOO_CHART_BASE or system HTTPS_PROXY — see README',
+      'CN: set FINNHUB_API_KEY in .env.local or Cursor Dashboard secret for SPY/QQQ quotes',
+      'Yahoo optional for SPX/VIX/bars: YAHOO_CHART_BASE or HTTPS_PROXY — see README',
     ],
   });
 });

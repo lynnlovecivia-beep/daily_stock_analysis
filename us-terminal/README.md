@@ -3,20 +3,36 @@
 Self-hosted mini terminal for **SPY / SPX (^GSPC) / QQQ** (+ optional **^VIX**).
 
 ```
-Yahoo chart API → Node daemon → atomic JSON snapshot → Express UI (localhost)
+Finnhub REST (SPY/QQQ quotes, when key set)
+  + Yahoo chart (bars + SPX/VIX; Yahoo also quote fallback)
+  → Node daemon → atomic JSON → Express UI (localhost)
 ```
 
-No API keys for the Yahoo path. Code lives in this folder — checkout the PR branch that contains `us-terminal/` (not necessarily `main`).
+**CN note:** Yahoo often returns HTTP 403. Set `FINNHUB_API_KEY` so SPY/QQQ quotes work without Yahoo. SPX/VIX and OHLCV bars still try Yahoo (optional / stale-carry).
+
+Code lives in this folder — checkout the PR branch that contains `us-terminal/` (not necessarily `main`).
 
 ## Requirements
 
 - **Node.js 18+** (https://nodejs.org)
-- Outbound HTTPS to Yahoo chart hosts (may need proxy in CN)
+- **Recommended in CN:** free Finnhub API key (https://finnhub.io/register)
+- Optional: outbound HTTPS to Yahoo chart hosts (proxy may be needed in CN)
+
+## Secrets (do not paste into chat)
+
+| Where | How |
+|-------|-----|
+| **Local** | Copy `.env.local.example` → `us-terminal/.env.local`, set `FINNHUB_API_KEY=…` (gitignored) |
+| **Cursor Dashboard** | Add secret named `FINNHUB_API_KEY` (Cloud Agents / environment secrets) |
+
+Never commit keys. Never paste keys into chat or PR comments.
 
 ## Windows (recommended)
 
 ```bat
 cd us-terminal
+copy .env.local.example .env.local
+REM edit .env.local and set FINNHUB_API_KEY=
 npm.cmd install
 npm.cmd start
 ```
@@ -35,6 +51,7 @@ npm.cmd run doctor
 
 ```bash
 cd us-terminal
+cp .env.local.example .env.local   # then edit FINNHUB_API_KEY
 npm install
 npm start
 ```
@@ -50,20 +67,16 @@ npm run server
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
+| `FINNHUB_API_KEY` | — | **Preferred for quotes (SPY/QQQ)**. Free key from finnhub.io |
+| `FINNHUB_API_BASE` | `https://finnhub.io/api/v1` | Finnhub REST root |
 | `HOST` | `127.0.0.1,::1` | Loopback only (both IPv4/IPv6). Public binds refused. |
 | `PORT` | `3847` | Web UI port |
 | `POLL_MS` | `60000` | Daemon poll interval |
-| `YAHOO_CHART_BASE` | `https://query1.finance.yahoo.com` | Chart API root; try `query2` if blocked |
+| `YAHOO_CHART_BASE` | `https://query1.finance.yahoo.com` | Chart/bars (+ SPX/VIX); try `query2` if blocked |
 | `YAHOO_UA` | `Mozilla/5.0` | User-Agent |
-| `HTTPS_PROXY` / `HTTP_PROXY` | — | Use your local proxy when Yahoo is blocked |
+| `HTTPS_PROXY` / `HTTP_PROXY` | — | Proxy when Yahoo is blocked |
 
-Windows CMD example when Yahoo is unreachable:
-
-```bat
-set YAHOO_CHART_BASE=https://query2.finance.yahoo.com
-set HTTPS_PROXY=http://127.0.0.1:7890
-npm.cmd start
-```
+Priority: **Finnhub quote when key set** → Yahoo quote/bars fallback. Free Finnhub does **not** support SPX/`^GSPC` or VIX indices — those stay Yahoo-optional.
 
 ## “Won’t open” checklist
 
@@ -71,16 +84,18 @@ npm.cmd start
 2. Node missing → install Node 18+  
 3. Browser `ERR_CONNECTION_REFUSED` → server not running (`npm start` / `start.cmd`)  
 4. Port busy → `set PORT=3848` then restart  
-5. Page loads but no quotes → Yahoo blocked; set proxy / `YAHOO_CHART_BASE`, run `npm run doctor`
+5. Page loads but no SPY/QQQ → set `FINNHUB_API_KEY` in `.env.local`, run `npm run doctor`  
+6. No SPX/VIX/bars → Yahoo blocked; set proxy / `YAHOO_CHART_BASE` (quotes can still show via Finnhub)
 
 ## What works in v1
 
-- Quotes + daily/intraday bars for SPY, SPX, QQQ, VIX  
+- Finnhub REST quotes for SPY / QQQ when key present  
+- Yahoo quotes/bars for SPY, SPX, QQQ, VIX (fallback / indices)  
 - Atomic JSON write; stale carry on failure  
-- Clear port-in-use / Yahoo-unreachable errors  
-- UI banner (Chinese) when snapshot missing or Yahoo fails  
+- Clear port-in-use / unreachable errors  
+- UI banner (Chinese) when snapshot missing or sources fail  
 - Loopback-only bind  
 
 ## Out of scope
 
-TradingView MCP, ICT/SMC, crypto orderflow, broker APIs, auth, public deploy, paid market-data APIs.
+TradingView MCP, ICT/SMC, crypto orderflow, broker APIs, auth, public deploy, Finnhub WebSocket (stub only).
