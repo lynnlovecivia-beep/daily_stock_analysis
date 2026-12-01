@@ -268,9 +268,9 @@ function applyPulse(data) {
     el.statusDot.className = 'dot ok';
     el.statusText.textContent = `partial · ${label} · ${statusTail}`;
     showBanner(
-      `<strong>${label}</strong>（自动刷新 ${data.pollMs ? Math.round(data.pollMs / 1000) + 's' : '…'}）<br>` +
+      `<strong>${label}</strong> · 自动刷新约 ${data.pollMs ? Math.round(data.pollMs / 1000) + 's' : '15s'}（状态栏 <code>#seq</code> / <code>Ns ago</code> 应持续变化）<br>` +
         `${data.warningZh || data.messageZh || '主报价可用；部分指数/K 线降级。'}<br>` +
-        `SPX 可能显示 <code>spy-proxy</code>（由 SPY×比率估算）。可选 <code>FRED_API_KEY</code> / <code>STOOQ_API_KEY</code> / Yahoo 代理。`,
+        `若 <code>#seq</code> 长期不变：确认用 <code>npm start</code>（需同时跑 pulse+server），硬刷新页面，看终端 heartbeat。`,
       'warn'
     );
   } else if (keys.some((k) => data.symbols[k]?.stale)) {

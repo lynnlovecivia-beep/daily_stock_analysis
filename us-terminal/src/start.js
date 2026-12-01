@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
  * Boot daemon + local web UI together (Windows / macOS / Linux).
+ * Restarts the pulse daemon if it exits so snapshots keep refreshing.
  */
 
 import { spawn } from 'child_process';
@@ -44,41 +45,22 @@ console.log('  US Equity Terminal');
 console.log(`  Open:  http://127.0.0.1:${PORT}`);
 console.log(
   hasFinnhub
-    ? '  Quotes: Finnhub primary (SPY/QQQ) · Yahoo for SPX/VIX/bars'
+    ? '  Quotes: Finnhub primary (SPY/QQQ) · refresh ~15s · SSE on'
     : '  Quotes: Yahoo (set FINNHUB_API_KEY in .env.local for CN)'
 );
+console.log('  Processes: pulse daemon + web server (both required)');
 console.log('  Keep this window open. Ctrl+C to stop.');
 console.log('══════════════════════════════════════════════');
 console.log('');
 
-const children = [];
-
-function spawnNode(scriptArgs, label) {
-  const child = spawn(process.execPath, scriptArgs, {
-    cwd: ROOT,
-    env: process.env,
-    stdio: 'inherit',
-    // Windows: do not use detached; keep children in the same console tree
-    windowsHide: false,
-  });
-  child.on('error', (err) => {
-    console.error(`[us-terminal] failed to start ${label}: ${err.message}`);
-  });
-  children.push({ child, label });
-  return child;
-}
-
-const pulseDaemon = spawnNode(
-  [join(ROOT, 'src', 'us-equity-pulse.js'), '--daemon'],
-  'pulse'
-);
-const server = spawnNode([join(ROOT, 'src', 'server.js')], 'server');
+const children = new Map(); // label -> child
+let shuttingDown = false;
+let pulseRestarts = 0;
 
 function killChild(child) {
   if (!child || child.killed) return;
   try {
     if (IS_WIN) {
-      // SIGINT is unreliable on Windows child processes
       spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
         stdio: 'ignore',
         windowsHide: true,
@@ -95,46 +77,90 @@ function killChild(child) {
   }
 }
 
-let shuttingDown = false;
+function spawnNode(scriptArgs, label) {
+  const child = spawn(process.execPath, scriptArgs, {
+    cwd: ROOT,
+    env: process.env,
+    stdio: 'inherit',
+    windowsHide: false,
+  });
+  child.on('error', (err) => {
+    console.error(`[us-terminal] failed to start ${label}: ${err.message}`);
+  });
+  children.set(label, child);
+  return child;
+}
+
+function startPulse() {
+  const child = spawnNode(
+    [join(ROOT, 'src', 'us-equity-pulse.js'), '--daemon'],
+    'pulse'
+  );
+  console.log(`[us-terminal] pulse daemon started (pid ${child.pid})`);
+  child.on('exit', (code, signal) => {
+    children.delete('pulse');
+    if (shuttingDown) return;
+    if (signal === 'SIGINT' || signal === 'SIGTERM') return;
+    pulseRestarts += 1;
+    const delay = Math.min(15_000, 1_000 * pulseRestarts);
+    console.error(
+      `[us-terminal] pulse daemon exited (code=${code}). restarting in ${delay}ms (#${pulseRestarts})…`
+    );
+    if (!hasFinnhub) {
+      console.error(
+        '  CN tip: set FINNHUB_API_KEY in .env.local (or Cursor secret), then restart.'
+      );
+    }
+    setTimeout(() => {
+      if (!shuttingDown) startPulse();
+    }, delay);
+  });
+  return child;
+}
+
+function startServer() {
+  const child = spawnNode([join(ROOT, 'src', 'server.js')], 'server');
+  console.log(`[us-terminal] web server starting (pid ${child.pid})`);
+  child.on('exit', (code, signal) => {
+    children.delete('server');
+    if (shuttingDown) return;
+    if (signal === 'SIGINT' || signal === 'SIGTERM') {
+      shutdown('server-signal');
+      return;
+    }
+    console.error(`[us-terminal] web server exited (code=${code}).`);
+    if (code === 1) {
+      console.error('  Common cause: port in use. Try:  set PORT=3848 && npm start');
+    }
+    shutdown('server-exit');
+    process.exit(code ?? 1);
+  });
+  return child;
+}
+
 function shutdown(reason) {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`[us-terminal] shutting down (${reason})`);
-  for (const { child } of children) killChild(child);
+  for (const child of children.values()) killChild(child);
   setTimeout(() => process.exit(0), IS_WIN ? 800 : 200).unref?.();
 }
 
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 if (IS_WIN) {
-  // Extra: when console window is closed
   process.on('SIGHUP', () => shutdown('SIGHUP'));
 }
 
-pulseDaemon.on('exit', (code, signal) => {
-  if (shuttingDown) return;
-  if (signal === 'SIGINT' || signal === 'SIGTERM') return;
-  // Daemon may exit(0) never in --daemon mode; non-zero = real failure
-  if (code !== 0 && code != null) {
-    console.error(
-      `[us-terminal] pulse daemon exited (code=${code}). UI stays up; data may be stale/empty.`
-    );
-    console.error(
-      '  CN tip: set FINNHUB_API_KEY in .env.local (or Cursor secret). Yahoo optional via proxy — see README.'
-    );
-  }
-});
+startPulse();
+startServer();
 
-server.on('exit', (code, signal) => {
+// Parent heartbeat so users see both processes are meant to stay alive
+setInterval(() => {
   if (shuttingDown) return;
-  if (signal === 'SIGINT' || signal === 'SIGTERM') {
-    shutdown('server-signal');
-    return;
-  }
-  console.error(`[us-terminal] web server exited (code=${code}).`);
-  if (code === 1) {
-    console.error('  Common cause: port in use. Try:  set PORT=3848 && npm start');
-  }
-  killChild(pulseDaemon);
-  process.exit(code ?? 1);
-});
+  const pulse = children.get('pulse');
+  const server = children.get('server');
+  console.log(
+    `[us-terminal] heartbeat pulse=${pulse && !pulse.killed ? 'up' : 'DOWN'} server=${server && !server.killed ? 'up' : 'DOWN'} restarts=${pulseRestarts}`
+  );
+}, 60_000).unref?.();

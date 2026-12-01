@@ -78,18 +78,38 @@ function envKey(name) {
 }
 
 function pollMs() {
-  const n = Number(process.env.POLL_MS || (envKey('FINNHUB_API_KEY') ? 30_000 : 60_000));
-  return Number.isFinite(n) && n >= 5_000 ? n : 30_000;
+  // Finnhub-primary path is fast — default 15s so UI seq/age visibly moves
+  const n = Number(process.env.POLL_MS || (envKey('FINNHUB_API_KEY') ? 15_000 : 60_000));
+  return Number.isFinite(n) && n >= 5_000 ? n : 15_000;
+}
+
+function yahooTimeoutMs() {
+  // CN: Yahoo often hangs until AbortSignal fires. Keep short when Finnhub is primary
+  // so quote refresh is not blocked for minutes.
+  if (process.env.YAHOO_TIMEOUT_MS) {
+    const n = Number(process.env.YAHOO_TIMEOUT_MS);
+    if (Number.isFinite(n) && n >= 500) return n;
+  }
+  return envKey('FINNHUB_API_KEY') ? 2_500 : 12_000;
 }
 
 function yahooBases() {
   const preferred = (process.env.YAHOO_CHART_BASE || '').replace(/\/$/, '');
-  const list = [
-    preferred,
-    'https://query1.finance.yahoo.com',
-    'https://query2.finance.yahoo.com',
-  ].filter(Boolean);
-  return [...new Set(list)];
+  // Prefer query2 first when Finnhub is on (CN often blocks query1 harder)
+  const list = envKey('FINNHUB_API_KEY')
+    ? [preferred, 'https://query2.finance.yahoo.com', 'https://query1.finance.yahoo.com']
+    : [preferred, 'https://query1.finance.yahoo.com', 'https://query2.finance.yahoo.com'];
+  return [...new Set(list.filter(Boolean))];
+}
+
+/** When Finnhub is primary, skip Yahoo most ticks (it can hang ~minutes in CN). */
+function shouldProbeYahoo(pulseSeq) {
+  if (process.env.YAHOO_FORCE === '1') return true;
+  if (!envKey('FINNHUB_API_KEY')) return true;
+  const every = Math.max(2, Number(process.env.YAHOO_PROBE_EVERY || 10));
+  // Never probe on the first tick — users need an immediate snapshot.
+  // Probe on every Nth tick afterwards (10, 20, …).
+  return pulseSeq > 1 && pulseSeq % every === 0;
 }
 
 function classifyFetchError(err, { triedFinnhub = false, triedYahoo = false } = {}) {
@@ -129,13 +149,18 @@ function classifyFetchError(err, { triedFinnhub = false, triedYahoo = false } = 
 
 async function fetchYahooChart(yahooSymbol, { range = '1d', interval = '5m' } = {}) {
   let lastErr = null;
-  for (const base of yahooBases()) {
+  const timeoutMs = yahooTimeoutMs();
+  const bases = yahooBases();
+  // With Finnhub primary, only try one host per tick to avoid stacking timeouts
+  const tryBases = envKey('FINNHUB_API_KEY') ? bases.slice(0, 1) : bases;
+  for (const base of tryBases) {
     try {
       const encoded = encodeURIComponent(yahooSymbol);
       const url = `${base}/v8/finance/chart/${encoded}?range=${range}&interval=${interval}`;
       const res = await fetch(url, {
-        headers: { 'User-Agent': YAHOO_UA, Accept: 'application/json' },
-        signal: AbortSignal.timeout(12_000),
+        headers: { 'User-Agent': YAHOO_UA, Accept: 'application/json', 'Cache-Control': 'no-cache' },
+        signal: AbortSignal.timeout(timeoutMs),
+        cache: 'no-store',
       });
       if (!res.ok) throw new Error(`HTTP ${res.status} @ ${base}`);
       const json = await res.json();
@@ -201,10 +226,14 @@ function barsFromChart(result, interval, source = 'yahoo') {
 async function fetchFinnhubQuote(finnhubSymbol) {
   const key = envKey('FINNHUB_API_KEY');
   if (!key) throw new Error('FINNHUB_API_KEY not set');
-  const url = `${FINNHUB_API_BASE}/quote?symbol=${encodeURIComponent(finnhubSymbol)}&token=${encodeURIComponent(key)}`;
+  // cache-buster so intermediaries cannot stick a stale quote body
+  const url =
+    `${FINNHUB_API_BASE}/quote?symbol=${encodeURIComponent(finnhubSymbol)}` +
+    `&token=${encodeURIComponent(key)}&_=${Date.now()}`;
   const res = await fetch(url, {
-    headers: { Accept: 'application/json' },
-    signal: AbortSignal.timeout(12_000),
+    headers: { Accept: 'application/json', 'Cache-Control': 'no-cache' },
+    signal: AbortSignal.timeout(10_000),
+    cache: 'no-store',
   });
   if (!res.ok) {
     let detail = '';
@@ -440,20 +469,32 @@ async function fetchYahooBarsBundle(sym) {
   };
 }
 
-async function resolveBars(sym, quote) {
+async function resolveBars(sym, quote, { probeYahoo = true } = {}) {
   const errors = [];
-  // 1) Yahoo
-  try {
-    const y = await fetchYahooBarsBundle(sym);
-    seedDailyBars(HISTORY_DIR, sym.key, y.barsDaily.ohlcv);
-    return { ...y, triedYahoo: true, partialErrors: errors };
-  } catch (err) {
-    errors.push(`yahoo-bars:${err.message}`);
+
+  // Fast path: always refresh local history from current quote first
+  let local = null;
+  if (quote) {
+    local = recordQuoteSample(HISTORY_DIR, sym.key, quote);
+  }
+  if (!local) local = loadHistoryBars(HISTORY_DIR, sym.key);
+
+  // 1) Yahoo (optional — skipped most Finnhub ticks because CN timeouts stall refresh)
+  if (probeYahoo) {
+    try {
+      const y = await fetchYahooBarsBundle(sym);
+      seedDailyBars(HISTORY_DIR, sym.key, y.barsDaily.ohlcv);
+      return { ...y, triedYahoo: true, partialErrors: errors };
+    } catch (err) {
+      errors.push(`yahoo-bars:${err.message}`);
+    }
+  } else {
+    errors.push('yahoo-bars:skipped_fast_refresh');
   }
 
-  // 2) Finnhub candles (often paid)
+  // 2) Finnhub candles (often paid) — only on Yahoo-probe ticks
   const fhSym = Array.isArray(sym.finnhub) ? sym.finnhub[0] : sym.finnhub;
-  if (fhSym && envKey('FINNHUB_API_KEY')) {
+  if (probeYahoo && fhSym && envKey('FINNHUB_API_KEY')) {
     try {
       const daily = await fetchFinnhubCandles(fhSym, 'D', 365);
       seedDailyBars(HISTORY_DIR, sym.key, daily.ohlcv);
@@ -461,7 +502,7 @@ async function resolveBars(sym, quote) {
         barsDaily: daily,
         barsIntraday: null,
         quoteFromChart: null,
-        triedYahoo: true,
+        triedYahoo: false,
         partialErrors: errors,
       };
     } catch (err) {
@@ -469,8 +510,8 @@ async function resolveBars(sym, quote) {
     }
   }
 
-  // 3) Stooq
-  if (sym.stooq) {
+  // 3) Stooq / FRED only on probe ticks (network + optional keys)
+  if (probeYahoo && sym.stooq) {
     try {
       const s = await fetchStooqDaily(sym.stooq);
       seedDailyBars(HISTORY_DIR, sym.key, s.barsDaily.ohlcv);
@@ -478,7 +519,7 @@ async function resolveBars(sym, quote) {
         barsDaily: s.barsDaily,
         barsIntraday: null,
         quoteFromChart: s.quote,
-        triedYahoo: true,
+        triedYahoo: false,
         partialErrors: errors,
       };
     } catch (err) {
@@ -486,8 +527,7 @@ async function resolveBars(sym, quote) {
     }
   }
 
-  // 4) FRED (index series)
-  if (sym.fred && envKey('FRED_API_KEY')) {
+  if (probeYahoo && sym.fred && envKey('FRED_API_KEY')) {
     try {
       const f = await fetchFredSeries(sym.fred, 260);
       seedDailyBars(HISTORY_DIR, sym.key, f.barsDaily.ohlcv);
@@ -495,7 +535,7 @@ async function resolveBars(sym, quote) {
         barsDaily: f.barsDaily,
         barsIntraday: null,
         quoteFromChart: f.quote,
-        triedYahoo: true,
+        triedYahoo: false,
         partialErrors: errors,
       };
     } catch (err) {
@@ -503,17 +543,13 @@ async function resolveBars(sym, quote) {
     }
   }
 
-  // 5) Local history + synthetic
-  let local = loadHistoryBars(HISTORY_DIR, sym.key);
-  if (quote) {
-    local = recordQuoteSample(HISTORY_DIR, sym.key, quote) || local;
-  }
+  // 4) Local history + synthetic (always available for Finnhub quote ticks)
   if (local?.barsDaily?.ohlcv?.length) {
     return {
       barsDaily: local.barsDaily,
       barsIntraday: local.barsIntraday,
       quoteFromChart: null,
-      triedYahoo: true,
+      triedYahoo: probeYahoo,
       partialErrors: errors,
     };
   }
@@ -523,7 +559,7 @@ async function resolveBars(sym, quote) {
       barsDaily: synth,
       barsIntraday: null,
       quoteFromChart: null,
-      triedYahoo: true,
+      triedYahoo: probeYahoo,
       partialErrors: errors,
     };
   }
@@ -531,7 +567,7 @@ async function resolveBars(sym, quote) {
     barsDaily: null,
     barsIntraday: null,
     quoteFromChart: null,
-    triedYahoo: true,
+    triedYahoo: probeYahoo,
     partialErrors: errors,
   };
 }
@@ -545,6 +581,7 @@ async function fetchSymbol(sym, ctx = {}) {
   let fredBundle = null;
   let stooqBundle = null;
   const hasFh = Boolean(envKey('FINNHUB_API_KEY'));
+  const probeYahoo = ctx.probeYahoo !== false;
   const fhList = Array.isArray(sym.finnhub)
     ? sym.finnhub
     : sym.finnhub
@@ -557,7 +594,7 @@ async function fetchSymbol(sym, ctx = {}) {
       triedFinnhub = true;
       try {
         quote = await fetchFinnhubQuote(fs);
-        await sleep(60);
+        await sleep(40);
         break;
       } catch (err) {
         errors.push(`finnhub:${fs}:${err.message}`);
@@ -565,7 +602,17 @@ async function fetchSymbol(sym, ctx = {}) {
     }
   }
 
-  if (!quote) {
+  // SPX fast path: prefer spy-proxy over Yahoo hang when Finnhub primary
+  if (!quote && sym.key === 'SPX' && hasFh && ctx.spyQuote && !probeYahoo) {
+    try {
+      quote = spyProxySpx(ctx.spyQuote);
+      log(`  · SPX via SPY×ratio (${quote.ratio}) [fast]`);
+    } catch (err) {
+      errors.push(`spy-proxy:${err.message}`);
+    }
+  }
+
+  if (!quote && probeYahoo) {
     triedYahoo = true;
     try {
       yahooBundle = await fetchYahooBarsBundle(sym);
@@ -573,6 +620,8 @@ async function fetchSymbol(sym, ctx = {}) {
     } catch (err) {
       errors.push(`yahoo:${err.message}`);
     }
+  } else if (!quote && !probeYahoo) {
+    errors.push('yahoo:skipped_fast_refresh');
   }
 
   if (!quote && sym.fred && envKey('FRED_API_KEY')) {
@@ -584,7 +633,7 @@ async function fetchSymbol(sym, ctx = {}) {
     }
   }
 
-  if (!quote && sym.stooq) {
+  if (!quote && probeYahoo && sym.stooq) {
     try {
       stooqBundle = await fetchStooqDaily(sym.stooq);
       quote = stooqBundle.quote;
@@ -630,7 +679,7 @@ async function fetchSymbol(sym, ctx = {}) {
     barsDaily = stooqBundle.barsDaily;
     seedDailyBars(HISTORY_DIR, sym.key, barsDaily.ohlcv);
   } else {
-    const resolved = await resolveBars(sym, quote);
+    const resolved = await resolveBars(sym, quote, { probeYahoo });
     barsDaily = resolved.barsDaily;
     barsIntraday = resolved.barsIntraday;
     triedYahoo = triedYahoo || resolved.triedYahoo;
@@ -812,7 +861,13 @@ async function runOnce() {
   let lastErr = null;
   let anyTriedFinnhub = false;
   let anyTriedYahoo = false;
-  const ctx = { spyQuote: null };
+  const probeYahoo = shouldProbeYahoo(pulseSeq);
+  const ctx = { spyQuote: null, probeYahoo };
+  if (!probeYahoo) {
+    log('  fast refresh (Finnhub quotes + local bars; Yahoo probe skipped this tick)');
+  } else {
+    log(`  yahoo probe tick (timeout=${yahooTimeoutMs()}ms)`);
+  }
 
   // Fetch SPY first so SPX proxy can use it
   const ordered = [

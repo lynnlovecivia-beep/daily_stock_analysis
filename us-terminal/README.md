@@ -55,15 +55,20 @@ npm install && npm start
 | `FINNHUB_API_KEY` | — | SPY/QQQ quotes (primary in CN) |
 | `FRED_API_KEY` | — | Optional SPX (`SP500`) / VIX (`VIXCLS`) daily |
 | `STOOQ_API_KEY` | — | Optional daily CSV for spy.us / qqq.us / ^spx |
-| `POLL_MS` | `30000` if Finnhub else `60000` | Daemon interval (min 5000) |
+| `POLL_MS` | `15000` if Finnhub else `60000` | Daemon interval (min 5000) |
+| `YAHOO_TIMEOUT_MS` | `2500` if Finnhub else `12000` | Yahoo abort timeout |
+| `YAHOO_PROBE_EVERY` | `10` | With Finnhub, only every Nth tick probes Yahoo bars |
+| `YAHOO_FORCE` | — | `1` = probe Yahoo every tick (slow in CN) |
 | `YAHOO_CHART_BASE` | query1 | Also auto-tries query2 |
 | `HTTPS_PROXY` | — | When Yahoo is blocked |
 
 ## Refresh
 
 - Daemon reloads `.env.local` each tick; writes `pulseSeq` + `fetchedAt`
+- With Finnhub: **fast ticks** (~1s) skip Yahoo; occasional Yahoo probe only
 - UI: **SSE** `/sse/pulse` + 5s poll (`Cache-Control: no-store`)
-- Status shows `#seq · Ns ago` so you can see updates without restart
+- Status shows `#seq · Ns ago` — if `#seq` stuck, pulse daemon is not running
+- `npm start` launches **both** pulse + server and auto-restarts pulse; look for `heartbeat pulse=up`
 
 ## Charts / SPX without Yahoo
 

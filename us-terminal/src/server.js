@@ -54,13 +54,20 @@ app.use(
 
 function snapshotStatus() {
   const data = readJsonSafe(DATA);
+  const fetchedAt = data?.fetchedAt || null;
+  const ageSec =
+    fetchedAt && Number.isFinite(fetchedAt)
+      ? Math.max(0, Math.round((Date.now() - fetchedAt) / 1000))
+      : null;
   return {
     hasSnapshot: existsSync(DATA) && !!data,
     symbolCount: data?.symbols ? Object.keys(data.symbols).length : 0,
     ok: data?.ok !== false && !!(data?.symbols && Object.keys(data.symbols).length),
     status: data?.status || null,
     pulseSeq: data?.pulseSeq || null,
-    fetchedAt: data?.fetchedAt || null,
+    pollMs: data?.pollMs || null,
+    fetchedAt,
+    ageSec,
     error: data?.error || null,
     errorDetail: data?.errorDetail || null,
     timestamp: data?.timestamp || null,
