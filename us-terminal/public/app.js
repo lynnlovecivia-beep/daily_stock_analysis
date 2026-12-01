@@ -96,11 +96,12 @@ function renderQuotes(symbols) {
       const chgClass = q.changePct == null ? '' : up ? 'up' : 'down';
       const chgSign = q.changePct != null && q.changePct >= 0 ? '+' : '';
       const stale = q.stale ? '<span class="badge">stale</span>' : '';
+      const approx = q.approx ? '<span class="badge">approx</span>' : '';
       const src = q.quoteSource ? `<span class="badge">${q.quoteSource}</span>` : '';
       const symHint = q.yahoo || q.finnhub || '';
       return `
         <article class="quote" data-sym="${key}">
-          <div class="sym"><strong>${key}</strong>${stale}${src}<span>${symHint}</span></div>
+          <div class="sym"><strong>${key}</strong>${stale}${approx}${src}<span>${symHint}</span></div>
           <div class="px">${fmt(q.price)}</div>
           <div class="chg ${chgClass}">
             ${chgSign}${fmt(q.change)} · ${chgSign}${fmt(q.changePct)}%
@@ -150,13 +151,16 @@ function renderChart() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, cssW, cssH);
 
-  const bars = state?.bars?.[active]?.ohlcv || [];
-  el.chartTitle.textContent = `${active || '—'} · daily close`;
+  const barMeta = state?.bars?.[active] || {};
+  const bars = barMeta.ohlcv || [];
+  const barSrc = barMeta.source || '—';
+  el.chartTitle.textContent = `${active || '—'} · daily close · ${barSrc}`;
   if (!bars.length) {
-    el.chartHint.textContent = 'No bars yet.';
+    el.chartHint.textContent =
+      '暂无 K 线。Finnhub 免费档通常无 candle；将用本地报价历史逐步积累，或配置 FRED/STOOQ/Yahoo 代理。';
     ctx.fillStyle = '#8fa0b8';
     ctx.font = '14px sans-serif';
-    ctx.fillText('No chart data', 20, 40);
+    ctx.fillText('No chart data yet — waiting for history seed', 20, 40);
     return;
   }
 
@@ -197,7 +201,7 @@ function renderChart() {
   ctx.fillText(fmt(min), 4, pad + h);
 
   const n = bars.length;
-  el.chartHint.textContent = `${n} daily bars · ${fmtDate(bars[0].t)} → ${fmtDate(bars[n - 1].t)}`;
+  el.chartHint.textContent = `${n} bars (${barSrc}) · ${fmtDate(bars[0].t)} → ${fmtDate(bars[n - 1].t)}`;
 }
 
 function renderTable() {
@@ -218,7 +222,23 @@ function renderTable() {
     .join('');
 }
 
+function ageLabel(data) {
+  const ms = data.fetchedAt ? Date.now() - data.fetchedAt : null;
+  if (ms == null || !Number.isFinite(ms)) return '';
+  const sec = Math.max(0, Math.round(ms / 1000));
+  return sec < 120 ? `${sec}s ago` : `${Math.round(sec / 60)}m ago`;
+}
+
 function applyPulse(data) {
+  // Skip identical seq to reduce flicker, but always accept newer
+  if (
+    state &&
+    data.pulseSeq != null &&
+    state.pulseSeq === data.pulseSeq &&
+    state.fetchedAt === data.fetchedAt
+  ) {
+    return;
+  }
   state = data;
   const keys = Object.keys(data.symbols || {});
   const ts = data.timestamp ? new Date(data.timestamp).toLocaleString() : '—';
@@ -230,39 +250,42 @@ function applyPulse(data) {
       : freshPrimary.length
         ? `${freshPrimary.join('/')} · ${data.source || 'quote'}`
         : data.source || '—');
+  const seq = data.pulseSeq != null ? `#${data.pulseSeq}` : '';
+  const age = ageLabel(data);
+  const statusTail = [seq, age, ts].filter(Boolean).join(' · ');
 
   if (level === 'error') {
     el.statusDot.className = 'dot err';
-    el.statusText.textContent = `${data.error || 'error'} · ${ts}`;
+    el.statusText.textContent = `${data.error || 'error'} · ${statusTail}`;
     showBanner(
       `<strong>行情不可用</strong><br>` +
         `${data.messageZh || data.errorDetail || data.error || 'SPY/QQQ 均无可用报价'}<br>` +
-        `国内请在 <code>us-terminal/.env.local</code> 配置 <code>FINNHUB_API_KEY</code>（勿贴到聊天；或 Cursor Secrets），然后重启 <code>npm start</code>。` +
+        `国内请在 <code>us-terminal/.env.local</code> 配置 <code>FINNHUB_API_KEY</code>（勿贴到聊天），然后重启 <code>npm start</code>。` +
         `诊断：<code>npm run doctor</code>`,
       'err'
     );
   } else if (level === 'partial') {
     el.statusDot.className = 'dot ok';
-    el.statusText.textContent = `partial · ${label} · ${ts}`;
+    el.statusText.textContent = `partial · ${label} · ${statusTail}`;
     showBanner(
-      `<strong>${label}</strong><br>` +
-        `${data.warningZh || data.messageZh || '主报价可用；Yahoo K 线 / SPX / VIX 暂不可用（国内常见 403）。'}<br>` +
-        `可选：<code>HTTPS_PROXY</code> 或 <code>YAHOO_CHART_BASE=https://query2.finance.yahoo.com</code>。不影响 Finnhub 报价。`,
+      `<strong>${label}</strong>（自动刷新 ${data.pollMs ? Math.round(data.pollMs / 1000) + 's' : '…'}）<br>` +
+        `${data.warningZh || data.messageZh || '主报价可用；部分指数/K 线降级。'}<br>` +
+        `SPX 可能显示 <code>spy-proxy</code>（由 SPY×比率估算）。可选 <code>FRED_API_KEY</code> / <code>STOOQ_API_KEY</code> / Yahoo 代理。`,
       'warn'
     );
   } else if (keys.some((k) => data.symbols[k]?.stale)) {
     el.statusDot.className = 'dot ok';
-    el.statusText.textContent = `stale · ${label} · ${ts}`;
+    el.statusText.textContent = `stale · ${label} · ${statusTail}`;
     showBanner(
       `<strong>部分数据为上一帧（stale）</strong><br>本轮部分源失败，界面仍显示上次成功快照。`,
       'warn'
     );
   } else {
     el.statusDot.className = 'dot ok';
-    el.statusText.textContent = `${label} · ${ts}`;
+    el.statusText.textContent = `${label} · ${statusTail}`;
     if (data.finnhubConfigured === false) {
       showBanner(
-        `<strong>未配置 Finnhub</strong><br>国内 Yahoo 常 403。请在 <code>.env.local</code> 或 Cursor Secrets 设置 <code>FINNHUB_API_KEY</code>（不要粘贴到聊天），然后重启终端。`,
+        `<strong>未配置 Finnhub</strong><br>国内 Yahoo 常 403。请在 <code>.env.local</code> 设置 <code>FINNHUB_API_KEY</code>（不要粘贴到聊天），然后重启。`,
         'warn'
       );
     } else {
@@ -278,7 +301,7 @@ function applyPulse(data) {
 
 async function refresh() {
   try {
-    const res = await fetch('/api/pulse', { cache: 'no-store' });
+    const res = await fetch(`/api/pulse?t=${Date.now()}`, { cache: 'no-store' });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) {
       el.statusDot.className = 'dot err';
@@ -302,9 +325,53 @@ async function refresh() {
   }
 }
 
+function startSse() {
+  if (!window.EventSource) return;
+  try {
+    const es = new EventSource('/sse/pulse');
+    es.onmessage = (ev) => {
+      try {
+        const data = JSON.parse(ev.data);
+        if (data && data.symbols) applyPulse(data);
+      } catch {
+        /* ignore bad frames */
+      }
+    };
+    es.onerror = () => {
+      // Browser will retry; polling remains as backup
+    };
+  } catch {
+    /* SSE optional */
+  }
+}
+
 window.addEventListener('resize', () => {
   if (state) renderChart();
 });
 
 refresh();
-setInterval(refresh, 15_000);
+startSse();
+setInterval(refresh, 5_000);
+// Keep age label fresh even if pulseSeq unchanged
+setInterval(() => {
+  if (state?.fetchedAt && el.statusText.textContent) {
+    const { level, freshPrimary, finnhubPrimary } = resolveUiStatus(state);
+    const label =
+      state.statusLabel ||
+      (finnhubPrimary.length
+        ? `${finnhubPrimary.join('/')} · Finnhub`
+        : freshPrimary.length
+          ? `${freshPrimary.join('/')} · ${state.source || 'quote'}`
+          : state.source || '—');
+    const seq = state.pulseSeq != null ? `#${state.pulseSeq}` : '';
+    const age = ageLabel(state);
+    const ts = state.timestamp ? new Date(state.timestamp).toLocaleString() : '—';
+    const prefix =
+      level === 'error'
+        ? state.error || 'error'
+        : level === 'partial'
+          ? `partial · ${label}`
+          : label;
+    el.statusText.textContent = [prefix, seq, age, ts].filter(Boolean).join(' · ');
+  }
+}, 1_000);

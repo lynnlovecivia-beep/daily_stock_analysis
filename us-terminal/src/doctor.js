@@ -81,17 +81,26 @@ async function main() {
   if (data?.symbols && Object.keys(data.symbols).length) {
     const status = data.status || (data.ok === false ? 'error' : data.partial ? 'partial' : 'ok');
     ok(
-      `snapshot present (${Object.keys(data.symbols).join(', ')}) status=${status} source=${data.source || '?'} ok=${data.ok !== false}`
+      `snapshot present (${Object.keys(data.symbols).join(', ')}) status=${status} source=${data.source || '?'} pulseSeq=${data.pulseSeq ?? '—'} ok=${data.ok !== false}`
     );
     if (data.statusLabel) info(`statusLabel: ${data.statusLabel}`);
+    if (data.fetchedAt) {
+      info(`fetchedAt age: ${Math.round((Date.now() - data.fetchedAt) / 1000)}s · pollMs=${data.pollMs || '?'}`);
+    }
     if (data.quoteSources) info(`quoteSources: ${JSON.stringify(data.quoteSources)}`);
     for (const [k, q] of Object.entries(data.symbols)) {
+      const bars = data.bars?.[k];
       info(
-        `${k}: quoteSource=${q.quoteSource || data.quoteSources?.[k] || '?'} price=${q.price ?? '—'} stale=${Boolean(q.stale)}`
+        `${k}: quoteSource=${q.quoteSource || data.quoteSources?.[k] || '?'} price=${q.price ?? '—'} stale=${Boolean(q.stale)} bars=${bars?.ohlcv?.length ?? 0}(${bars?.source || '—'})`
       );
     }
-    if (data.finnhubOk) ok('snapshot finnhubOk=true (SPY/QQQ via Finnhub)');
+    if (data.finnhubOk) ok('finnhub ok · snapshot has fresh SPY/QQQ via Finnhub');
     else if (data.finnhubConfigured) info('snapshot finnhubOk=false (key configured but no fresh Finnhub quotes)');
+    if (data.symbols?.SPX) {
+      ok(`SPX present via ${data.symbols.SPX.quoteSource}${data.symbols.SPX.approx ? ' (approx)' : ''}`);
+    } else {
+      bad('SPX missing in snapshot');
+    }
     if (data.warning) info(`snapshot warning: ${data.warning} — ${data.warningZh || data.messageZh || ''}`);
     if (data.error && status === 'error') {
       info(`snapshot error: ${data.error} — ${data.messageZh || data.errorDetail}`);

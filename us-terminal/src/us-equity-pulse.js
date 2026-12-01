@@ -1,77 +1,96 @@
 #!/usr/bin/env node
 /**
  * US Equity Pulse daemon
- * Quotes: Finnhub REST primary for SPY/QQQ when FINNHUB_API_KEY is set;
- *         Yahoo fallback (and for SPX/^GSPC, VIX — Finnhub free tier has no indices).
- * Bars:   Yahoo chart API (best-effort; recycle previous on failure).
  *
- * Usage:
- *   node src/us-equity-pulse.js            # one-shot
- *   node src/us-equity-pulse.js --daemon   # every POLL_MS (default 60s)
+ * Quotes:
+ *   SPY/QQQ — Finnhub REST primary (FINNHUB_API_KEY), Yahoo fallback
+ *   SPX    — Yahoo → Finnhub index attempt → FRED SP500 → Stooq → SPY×ratio proxy
+ *   VIX    — Yahoo → FRED VIXCLS (optional)
  *
- * Env:
- *   FINNHUB_API_KEY   free key from https://finnhub.io — prefer via .env.local or Cursor secret
- *   FINNHUB_API_BASE  default https://finnhub.io/api/v1
- *   YAHOO_CHART_BASE  default https://query1.finance.yahoo.com
- *                     try https://query2.finance.yahoo.com if query1 is blocked
- *   HTTPS_PROXY / HTTP_PROXY  system proxy (Node fetch respects these on recent Node)
+ * Bars:
+ *   Yahoo (query1+query2) → Finnhub candle (paid; soft-fail) → Stooq CSV →
+ *   FRED (SPX) → local quote history (always accumulates when quotes work)
+ *
+ * Env (never logged as values):
+ *   FINNHUB_API_KEY, FRED_API_KEY, STOOQ_API_KEY
+ *   YAHOO_CHART_BASE, POLL_MS, HTTPS_PROXY
  */
 
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { mkLogger, writeJsonAtomic, readJsonSafe, sleep, loadEnvFiles } from './lib.js';
+import {
+  recordQuoteSample,
+  seedDailyBars,
+  loadHistoryBars,
+  updateSpxSpyRatio,
+  readSpxSpyRatio,
+} from './history.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, '..');
 const OUT = join(ROOT, 'data', 'us_equity_pulse.json');
 const LOG = join(ROOT, 'data', 'us-equity-pulse.log');
+const HISTORY_DIR = join(ROOT, 'data', 'history');
+const RATIO_PATH = join(ROOT, 'data', 'spx_spy_ratio.json');
 const log = mkLogger(LOG);
 
 loadEnvFiles(ROOT);
 
-const POLL_MS = Number(process.env.POLL_MS || 60_000);
 const YAHOO_UA = process.env.YAHOO_UA || 'Mozilla/5.0';
-const YAHOO_CHART_BASE = (
-  process.env.YAHOO_CHART_BASE || 'https://query1.finance.yahoo.com'
-).replace(/\/$/, '');
-const FINNHUB_API_KEY = (process.env.FINNHUB_API_KEY || '').trim();
 const FINNHUB_API_BASE = (
   process.env.FINNHUB_API_BASE || 'https://finnhub.io/api/v1'
 ).replace(/\/$/, '');
-const HAS_FINNHUB = Boolean(FINNHUB_API_KEY);
+const FRED_API_BASE = (
+  process.env.FRED_API_BASE || 'https://api.stlouisfed.org/fred'
+).replace(/\/$/, '');
+const STOOQ_BASE = (process.env.STOOQ_BASE || 'https://stooq.com').replace(/\/$/, '');
 
-/** Display key → Yahoo / Finnhub symbols */
 const SYMBOLS = [
-  {
-    key: 'SPY',
-    yahoo: 'SPY',
-    finnhub: 'SPY',
-    label: 'SPDR S&P 500 ETF',
-    kind: 'etf',
-  },
+  { key: 'SPY', yahoo: 'SPY', finnhub: 'SPY', stooq: 'spy.us', label: 'SPDR S&P 500 ETF', kind: 'etf' },
   {
     key: 'SPX',
     yahoo: '^GSPC',
-    finnhub: null, // free Finnhub: indices not supported
+    // Free Finnhub usually rejects indices; do NOT use equity ticker "SPX".
+    finnhub: ['^GSPC'],
+    stooq: '^spx',
+    fred: 'SP500',
     label: 'S&P 500 Index',
     kind: 'index',
   },
-  {
-    key: 'QQQ',
-    yahoo: 'QQQ',
-    finnhub: 'QQQ',
-    label: 'Invesco QQQ Trust',
-    kind: 'etf',
-  },
+  { key: 'QQQ', yahoo: 'QQQ', finnhub: 'QQQ', stooq: 'qqq.us', label: 'Invesco QQQ Trust', kind: 'etf' },
   {
     key: 'VIX',
     yahoo: '^VIX',
-    finnhub: null, // free Finnhub: indices not supported
+    finnhub: null,
+    fred: 'VIXCLS',
     label: 'Cboe Volatility Index',
     kind: 'index',
     optional: true,
   },
 ];
+
+const PRIMARY_QUOTE_KEYS = ['SPY', 'QQQ'];
+const INDEX_KEYS = ['SPX', 'VIX'];
+
+function envKey(name) {
+  return (process.env[name] || '').trim();
+}
+
+function pollMs() {
+  const n = Number(process.env.POLL_MS || (envKey('FINNHUB_API_KEY') ? 30_000 : 60_000));
+  return Number.isFinite(n) && n >= 5_000 ? n : 30_000;
+}
+
+function yahooBases() {
+  const preferred = (process.env.YAHOO_CHART_BASE || '').replace(/\/$/, '');
+  const list = [
+    preferred,
+    'https://query1.finance.yahoo.com',
+    'https://query2.finance.yahoo.com',
+  ].filter(Boolean);
+  return [...new Set(list)];
+}
 
 function classifyFetchError(err, { triedFinnhub = false, triedYahoo = false } = {}) {
   const msg = String(err?.message || err || '');
@@ -85,48 +104,50 @@ function classifyFetchError(err, { triedFinnhub = false, triedYahoo = false } = 
     code === 'UND_ERR_CONNECT_TIMEOUT' ||
     /fetch failed|network|timeout|aborted|ENOTFOUND|ECONNREFUSED|HTTP 403|HTTP 429/i.test(msg);
 
-  if (triedFinnhub && !HAS_FINNHUB) {
-    /* unreachable */
-  }
-
   if (networkish && triedYahoo && !triedFinnhub) {
     return {
       error: 'yahoo_unreachable',
       errorDetail: `${msg}${code ? ` (${code})` : ''}`,
-      messageZh: HAS_FINNHUB
-        ? 'Yahoo 不可达；已配置 FINNHUB_API_KEY 时应优先走 Finnhub。请查看日志或运行 npm run doctor。'
-        : '无法连接 Yahoo（国内网络常见 403/阻断）。请在 us-terminal/.env.local 设置 FINNHUB_API_KEY（勿贴到聊天），或设 HTTPS_PROXY / YAHOO_CHART_BASE=https://query2.finance.yahoo.com。',
+      messageZh: envKey('FINNHUB_API_KEY')
+        ? 'Yahoo 不可达。已配置 Finnhub 时应仍有 SPY/QQQ；请重启 npm start 并看 doctor。'
+        : '无法连接 Yahoo（国内常见 403）。请在 .env.local 设置 FINNHUB_API_KEY（勿贴聊天）。',
     };
   }
-
   if (networkish && triedFinnhub) {
     return {
       error: 'quote_unreachable',
       errorDetail: `${msg}${code ? ` (${code})` : ''}`,
-      messageZh:
-        '行情源不可达（Finnhub/Yahoo）。检查 FINNHUB_API_KEY、网络，以及可选的 HTTPS_PROXY。详见 README。',
+      messageZh: '行情源不可达。检查 FINNHUB_API_KEY / 网络 / HTTPS_PROXY。',
     };
   }
-
   return {
     error: 'quote_fetch_failed',
     errorDetail: msg,
-    messageZh: '行情拉取失败。请查看 data/us-equity-pulse.log，或运行 npm run doctor。',
+    messageZh: '行情拉取失败。见 data/us-equity-pulse.log 或 npm run doctor。',
   };
 }
 
 async function fetchYahooChart(yahooSymbol, { range = '1d', interval = '5m' } = {}) {
-  const encoded = encodeURIComponent(yahooSymbol);
-  const url = `${YAHOO_CHART_BASE}/v8/finance/chart/${encoded}?range=${range}&interval=${interval}`;
-  const res = await fetch(url, {
-    headers: { 'User-Agent': YAHOO_UA, Accept: 'application/json' },
-    signal: AbortSignal.timeout(12_000),
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status} for ${yahooSymbol}`);
-  const json = await res.json();
-  const result = json?.chart?.result?.[0];
-  if (!result?.meta) throw new Error(`No chart meta for ${yahooSymbol}`);
-  return result;
+  let lastErr = null;
+  for (const base of yahooBases()) {
+    try {
+      const encoded = encodeURIComponent(yahooSymbol);
+      const url = `${base}/v8/finance/chart/${encoded}?range=${range}&interval=${interval}`;
+      const res = await fetch(url, {
+        headers: { 'User-Agent': YAHOO_UA, Accept: 'application/json' },
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status} @ ${base}`);
+      const json = await res.json();
+      const result = json?.chart?.result?.[0];
+      if (!result?.meta) throw new Error(`No chart meta @ ${base}`);
+      result.__yahooBase = base;
+      return result;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error(`Yahoo failed for ${yahooSymbol}`);
 }
 
 function quoteFromYahooMeta(meta) {
@@ -155,13 +176,32 @@ function quoteFromYahooMeta(meta) {
   };
 }
 
-/**
- * Finnhub /quote → { c,d,dp,h,l,o,pc,t }
- * Free tier: US equities/ETFs (SPY, QQQ). Indices (^GSPC, ^VIX) typically unsupported.
- */
+function barsFromChart(result, interval, source = 'yahoo') {
+  const ts = result.timestamp || [];
+  const q = result.indicators?.quote?.[0] || {};
+  const ohlcv = [];
+  for (let i = 0; i < ts.length; i++) {
+    const o = q.open?.[i];
+    const h = q.high?.[i];
+    const l = q.low?.[i];
+    const c = q.close?.[i];
+    if (o == null && h == null && l == null && c == null) continue;
+    ohlcv.push({
+      t: ts[i],
+      o: o ?? null,
+      h: h ?? null,
+      l: l ?? null,
+      c: c ?? null,
+      v: q.volume?.[i] ?? null,
+    });
+  }
+  return { interval, source, ohlcv };
+}
+
 async function fetchFinnhubQuote(finnhubSymbol) {
-  if (!HAS_FINNHUB) throw new Error('FINNHUB_API_KEY not set');
-  const url = `${FINNHUB_API_BASE}/quote?symbol=${encodeURIComponent(finnhubSymbol)}&token=${encodeURIComponent(FINNHUB_API_KEY)}`;
+  const key = envKey('FINNHUB_API_KEY');
+  if (!key) throw new Error('FINNHUB_API_KEY not set');
+  const url = `${FINNHUB_API_BASE}/quote?symbol=${encodeURIComponent(finnhubSymbol)}&token=${encodeURIComponent(key)}`;
   const res = await fetch(url, {
     headers: { Accept: 'application/json' },
     signal: AbortSignal.timeout(12_000),
@@ -169,7 +209,7 @@ async function fetchFinnhubQuote(finnhubSymbol) {
   if (!res.ok) {
     let detail = '';
     try {
-      detail = (await res.text()).slice(0, 200);
+      detail = (await res.text()).slice(0, 120);
     } catch {
       /* ignore */
     }
@@ -177,7 +217,6 @@ async function fetchFinnhubQuote(finnhubSymbol) {
   }
   const q = await res.json();
   if (q?.error) throw new Error(`Finnhub: ${q.error}`);
-  // Empty / all-zero often means unknown symbol on free tier
   if (q == null || (q.c === 0 && q.pc === 0 && q.t === 0)) {
     throw new Error(`Finnhub empty quote for ${finnhubSymbol}`);
   }
@@ -201,10 +240,10 @@ async function fetchFinnhubQuote(finnhubSymbol) {
     open: q.o ?? null,
     high: q.h ?? null,
     low: q.l ?? null,
-    volume: null, // quote endpoint has no volume
+    volume: null,
     change,
     changePct,
-    asOf: q.t ?? null,
+    asOf: q.t ?? Math.floor(Date.now() / 1000),
     currency: 'USD',
     exchange: null,
     stale: false,
@@ -212,86 +251,354 @@ async function fetchFinnhubQuote(finnhubSymbol) {
   };
 }
 
-function barsFromChart(result, interval) {
-  const ts = result.timestamp || [];
-  const q = result.indicators?.quote?.[0] || {};
-  const ohlcv = [];
-  for (let i = 0; i < ts.length; i++) {
-    const o = q.open?.[i];
-    const h = q.high?.[i];
-    const l = q.low?.[i];
-    const c = q.close?.[i];
-    if (o == null && h == null && l == null && c == null) continue;
-    ohlcv.push({
-      t: ts[i],
-      o: o ?? null,
-      h: h ?? null,
-      l: l ?? null,
-      c: c ?? null,
-      v: q.volume?.[i] ?? null,
-    });
+/** Finnhub candles — usually paid for US; soft-fail on free. */
+async function fetchFinnhubCandles(symbol, resolution = 'D', days = 365) {
+  const key = envKey('FINNHUB_API_KEY');
+  if (!key) throw new Error('no finnhub key');
+  const to = Math.floor(Date.now() / 1000);
+  const from = to - days * 86400;
+  const url =
+    `${FINNHUB_API_BASE}/stock/candle?symbol=${encodeURIComponent(symbol)}` +
+    `&resolution=${resolution}&from=${from}&to=${to}&token=${encodeURIComponent(key)}`;
+  const res = await fetch(url, {
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) throw new Error(`Finnhub candle HTTP ${res.status}`);
+  const j = await res.json();
+  if (j?.s !== 'ok' || !Array.isArray(j.t) || !j.t.length) {
+    throw new Error(`Finnhub candle unavailable (${j?.s || j?.error || 'empty'})`);
   }
-  return { interval, ohlcv };
+  const ohlcv = j.t.map((t, i) => ({
+    t,
+    o: j.o?.[i] ?? null,
+    h: j.h?.[i] ?? null,
+    l: j.l?.[i] ?? null,
+    c: j.c?.[i] ?? null,
+    v: j.v?.[i] ?? null,
+  }));
+  return { interval: resolution === 'D' ? '1d' : resolution, source: 'finnhub', ohlcv };
 }
 
-async function fetchYahooBars(sym) {
-  const intraday = await fetchYahooChart(sym.yahoo, { range: '1d', interval: '5m' });
-  await sleep(150);
-  const daily = await fetchYahooChart(sym.yahoo, { range: '1y', interval: '1d' });
+async function fetchFredSeries(seriesId, limit = 260) {
+  const key = envKey('FRED_API_KEY');
+  if (!key) throw new Error('FRED_API_KEY not set');
+  const url =
+    `${FRED_API_BASE}/series/observations?series_id=${encodeURIComponent(seriesId)}` +
+    `&api_key=${encodeURIComponent(key)}&file_type=json&sort_order=desc&limit=${limit}`;
+  const res = await fetch(url, { signal: AbortSignal.timeout(12_000) });
+  if (!res.ok) throw new Error(`FRED HTTP ${res.status}`);
+  const j = await res.json();
+  const obs = (j?.observations || []).filter((o) => o.value != null && o.value !== '.');
+  if (!obs.length) throw new Error(`FRED empty ${seriesId}`);
+  // newest first → reverse for bars
+  const ohlcv = obs
+    .slice()
+    .reverse()
+    .map((o) => {
+      const c = Number(o.value);
+      const t = Math.floor(Date.parse(`${o.date}T20:00:00Z`) / 1000);
+      return { t, o: c, h: c, l: c, c, v: null };
+    });
+  const last = ohlcv[ohlcv.length - 1];
+  const prev = ohlcv.length > 1 ? ohlcv[ohlcv.length - 2] : null;
+  const quote = {
+    price: last.c,
+    prevClose: prev?.c ?? null,
+    open: last.o,
+    high: last.h,
+    low: last.l,
+    volume: null,
+    change: prev ? Number((last.c - prev.c).toFixed(4)) : null,
+    changePct:
+      prev && prev.c
+        ? Number((((last.c - prev.c) / prev.c) * 100).toFixed(4))
+        : null,
+    asOf: last.t,
+    currency: 'USD',
+    exchange: 'FRED',
+    stale: false,
+    quoteSource: 'fred',
+  };
+  return { quote, barsDaily: { interval: '1d', source: 'fred', ohlcv } };
+}
+
+async function fetchStooqDaily(stooqSymbol) {
+  const key = envKey('STOOQ_API_KEY');
+  let url = `${STOOQ_BASE}/q/d/l/?s=${encodeURIComponent(stooqSymbol)}&i=d`;
+  if (key) url += `&apikey=${encodeURIComponent(key)}`;
+  const res = await fetch(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'text/csv,*/*' },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) throw new Error(`Stooq HTTP ${res.status}`);
+  const text = await res.text();
+  if (!/^Date,/im.test(text)) throw new Error('Stooq returned non-CSV (key/captcha?)');
+  const lines = text.trim().split(/\r?\n/).slice(1);
+  const ohlcv = [];
+  for (const line of lines) {
+    const [date, o, h, l, c, v] = line.split(',');
+    if (!date || !c || c === 'null') continue;
+    const t = Math.floor(Date.parse(`${date}T20:00:00Z`) / 1000);
+    if (!Number.isFinite(t)) continue;
+    ohlcv.push({
+      t,
+      o: o === 'null' ? null : Number(o),
+      h: h === 'null' ? null : Number(h),
+      l: l === 'null' ? null : Number(l),
+      c: Number(c),
+      v: v === 'null' || v === undefined ? null : Number(v),
+    });
+  }
+  if (!ohlcv.length) throw new Error('Stooq empty');
+  const last = ohlcv[ohlcv.length - 1];
+  const prev = ohlcv.length > 1 ? ohlcv[ohlcv.length - 2] : null;
   return {
-    quoteFromChart: quoteFromYahooMeta(intraday.meta),
-    barsDaily: barsFromChart(daily, '1d'),
-    barsIntraday: barsFromChart(intraday, '5m'),
+    quote: {
+      price: last.c,
+      prevClose: prev?.c ?? null,
+      open: last.o,
+      high: last.h,
+      low: last.l,
+      volume: last.v,
+      change: prev ? Number((last.c - prev.c).toFixed(4)) : null,
+      changePct:
+        prev?.c ? Number((((last.c - prev.c) / prev.c) * 100).toFixed(4)) : null,
+      asOf: last.t,
+      currency: 'USD',
+      exchange: 'Stooq',
+      stale: false,
+      quoteSource: 'stooq',
+    },
+    barsDaily: { interval: '1d', source: 'stooq', ohlcv: ohlcv.slice(-260) },
   };
 }
 
-async function fetchSymbol(sym) {
+function syntheticBarsFromQuote(quote) {
+  if (!quote?.price) return null;
+  const t = quote.asOf || Math.floor(Date.now() / 1000);
+  const prevT = t - 86400;
+  const ohlcv = [];
+  if (quote.prevClose != null) {
+    ohlcv.push({
+      t: prevT,
+      o: quote.prevClose,
+      h: quote.prevClose,
+      l: quote.prevClose,
+      c: quote.prevClose,
+      v: null,
+    });
+  }
+  ohlcv.push({
+    t,
+    o: quote.open ?? quote.price,
+    h: quote.high ?? quote.price,
+    l: quote.low ?? quote.price,
+    c: quote.price,
+    v: quote.volume ?? null,
+  });
+  return { interval: '1d', source: 'quote-synthetic', ohlcv };
+}
+
+function spyProxySpx(spyQuote) {
+  if (!spyQuote?.price) throw new Error('no SPY for proxy');
+  const ratio = readSpxSpyRatio(RATIO_PATH, 10);
+  const price = Number((spyQuote.price * ratio).toFixed(2));
+  const prevClose =
+    spyQuote.prevClose != null ? Number((spyQuote.prevClose * ratio).toFixed(2)) : null;
+  const open = spyQuote.open != null ? Number((spyQuote.open * ratio).toFixed(2)) : null;
+  const high = spyQuote.high != null ? Number((spyQuote.high * ratio).toFixed(2)) : null;
+  const low = spyQuote.low != null ? Number((spyQuote.low * ratio).toFixed(2)) : null;
+  return {
+    price,
+    prevClose,
+    open,
+    high,
+    low,
+    volume: null,
+    change: prevClose != null ? Number((price - prevClose).toFixed(4)) : spyQuote.change,
+    changePct: spyQuote.changePct,
+    asOf: spyQuote.asOf || Math.floor(Date.now() / 1000),
+    currency: 'USD',
+    exchange: 'SPY×ratio',
+    stale: false,
+    quoteSource: 'spy-proxy',
+    approx: true,
+    ratio,
+  };
+}
+
+async function fetchYahooBarsBundle(sym) {
+  const intraday = await fetchYahooChart(sym.yahoo, { range: '1d', interval: '5m' });
+  await sleep(120);
+  const daily = await fetchYahooChart(sym.yahoo, { range: '1y', interval: '1d' });
+  return {
+    quoteFromChart: quoteFromYahooMeta(intraday.meta),
+    barsDaily: barsFromChart(daily, '1d', 'yahoo'),
+    barsIntraday: barsFromChart(intraday, '5m', 'yahoo'),
+    yahooBase: intraday.__yahooBase || daily.__yahooBase,
+  };
+}
+
+async function resolveBars(sym, quote) {
   const errors = [];
-  let quote = null;
-  let barsDaily = null;
-  let barsIntraday = null;
-  let triedFinnhub = false;
-  let triedYahoo = false;
+  // 1) Yahoo
+  try {
+    const y = await fetchYahooBarsBundle(sym);
+    seedDailyBars(HISTORY_DIR, sym.key, y.barsDaily.ohlcv);
+    return { ...y, triedYahoo: true, partialErrors: errors };
+  } catch (err) {
+    errors.push(`yahoo-bars:${err.message}`);
+  }
 
-  const canFinnhub = HAS_FINNHUB && sym.finnhub;
-
-  // Quotes: Finnhub primary when key + symbol supported; else Yahoo; cross-fallback.
-  if (canFinnhub) {
-    triedFinnhub = true;
+  // 2) Finnhub candles (often paid)
+  const fhSym = Array.isArray(sym.finnhub) ? sym.finnhub[0] : sym.finnhub;
+  if (fhSym && envKey('FINNHUB_API_KEY')) {
     try {
-      quote = await fetchFinnhubQuote(sym.finnhub);
-      await sleep(80);
+      const daily = await fetchFinnhubCandles(fhSym, 'D', 365);
+      seedDailyBars(HISTORY_DIR, sym.key, daily.ohlcv);
+      return {
+        barsDaily: daily,
+        barsIntraday: null,
+        quoteFromChart: null,
+        triedYahoo: true,
+        partialErrors: errors,
+      };
     } catch (err) {
-      errors.push(`finnhub:${err.message}`);
-      log(`  · ${sym.key} Finnhub quote failed: ${err.message}`);
+      errors.push(`finnhub-candle:${err.message}`);
     }
   }
 
-  // Yahoo: bars always attempted; quote if Finnhub missing/failed
-  triedYahoo = true;
-  try {
-    const y = await fetchYahooBars(sym);
-    barsDaily = y.barsDaily;
-    barsIntraday = y.barsIntraday;
-    if (!quote) {
-      quote = y.quoteFromChart;
-    } else if (quote.volume == null && y.quoteFromChart.volume != null) {
-      // Enrich Finnhub quote with Yahoo volume when Yahoo still works
-      quote = { ...quote, volume: y.quoteFromChart.volume, exchange: quote.exchange || y.quoteFromChart.exchange };
+  // 3) Stooq
+  if (sym.stooq) {
+    try {
+      const s = await fetchStooqDaily(sym.stooq);
+      seedDailyBars(HISTORY_DIR, sym.key, s.barsDaily.ohlcv);
+      return {
+        barsDaily: s.barsDaily,
+        barsIntraday: null,
+        quoteFromChart: s.quote,
+        triedYahoo: true,
+        partialErrors: errors,
+      };
+    } catch (err) {
+      errors.push(`stooq:${err.message}`);
     }
-  } catch (err) {
-    errors.push(`yahoo:${err.message}`);
-    log(`  · ${sym.key} Yahoo failed: ${err.message}`);
+  }
 
-    // Yahoo failed and we still have no quote — try Finnhub if not already (shouldn't happen
-    // when key set + finnhub symbol, but covers "key set mid-run" / future wiring)
-    if (!quote && canFinnhub && !triedFinnhub) {
+  // 4) FRED (index series)
+  if (sym.fred && envKey('FRED_API_KEY')) {
+    try {
+      const f = await fetchFredSeries(sym.fred, 260);
+      seedDailyBars(HISTORY_DIR, sym.key, f.barsDaily.ohlcv);
+      return {
+        barsDaily: f.barsDaily,
+        barsIntraday: null,
+        quoteFromChart: f.quote,
+        triedYahoo: true,
+        partialErrors: errors,
+      };
+    } catch (err) {
+      errors.push(`fred-bars:${err.message}`);
+    }
+  }
+
+  // 5) Local history + synthetic
+  let local = loadHistoryBars(HISTORY_DIR, sym.key);
+  if (quote) {
+    local = recordQuoteSample(HISTORY_DIR, sym.key, quote) || local;
+  }
+  if (local?.barsDaily?.ohlcv?.length) {
+    return {
+      barsDaily: local.barsDaily,
+      barsIntraday: local.barsIntraday,
+      quoteFromChart: null,
+      triedYahoo: true,
+      partialErrors: errors,
+    };
+  }
+  const synth = syntheticBarsFromQuote(quote);
+  if (synth) {
+    return {
+      barsDaily: synth,
+      barsIntraday: null,
+      quoteFromChart: null,
+      triedYahoo: true,
+      partialErrors: errors,
+    };
+  }
+  return {
+    barsDaily: null,
+    barsIntraday: null,
+    quoteFromChart: null,
+    triedYahoo: true,
+    partialErrors: errors,
+  };
+}
+
+async function fetchSymbol(sym, ctx = {}) {
+  const errors = [];
+  let quote = null;
+  let triedFinnhub = false;
+  let triedYahoo = false;
+  let yahooBundle = null;
+  let fredBundle = null;
+  let stooqBundle = null;
+  const hasFh = Boolean(envKey('FINNHUB_API_KEY'));
+  const fhList = Array.isArray(sym.finnhub)
+    ? sym.finnhub
+    : sym.finnhub
+      ? [sym.finnhub]
+      : [];
+
+  // --- Quotes ---
+  if (hasFh && fhList.length) {
+    for (const fs of fhList) {
       triedFinnhub = true;
       try {
-        quote = await fetchFinnhubQuote(sym.finnhub);
-      } catch (err2) {
-        errors.push(`finnhub:${err2.message}`);
+        quote = await fetchFinnhubQuote(fs);
+        await sleep(60);
+        break;
+      } catch (err) {
+        errors.push(`finnhub:${fs}:${err.message}`);
       }
+    }
+  }
+
+  if (!quote) {
+    triedYahoo = true;
+    try {
+      yahooBundle = await fetchYahooBarsBundle(sym);
+      quote = yahooBundle.quoteFromChart;
+    } catch (err) {
+      errors.push(`yahoo:${err.message}`);
+    }
+  }
+
+  if (!quote && sym.fred && envKey('FRED_API_KEY')) {
+    try {
+      fredBundle = await fetchFredSeries(sym.fred, 5);
+      quote = fredBundle.quote;
+    } catch (err) {
+      errors.push(`fred:${err.message}`);
+    }
+  }
+
+  if (!quote && sym.stooq) {
+    try {
+      stooqBundle = await fetchStooqDaily(sym.stooq);
+      quote = stooqBundle.quote;
+    } catch (err) {
+      errors.push(`stooq:${err.message}`);
+    }
+  }
+
+  if (!quote && sym.key === 'SPX' && ctx.spyQuote) {
+    try {
+      quote = spyProxySpx(ctx.spyQuote);
+      log(`  · SPX via SPY×ratio (${quote.ratio})`);
+    } catch (err) {
+      errors.push(`spy-proxy:${err.message}`);
     }
   }
 
@@ -302,12 +609,57 @@ async function fetchSymbol(sym) {
     throw err;
   }
 
+  // --- Bars ---
+  let barsDaily = null;
+  let barsIntraday = null;
+  if (yahooBundle) {
+    barsDaily = yahooBundle.barsDaily;
+    barsIntraday = yahooBundle.barsIntraday;
+    seedDailyBars(HISTORY_DIR, sym.key, barsDaily.ohlcv);
+    if (quote.quoteSource === 'finnhub' && yahooBundle.quoteFromChart?.volume != null) {
+      quote = {
+        ...quote,
+        volume: yahooBundle.quoteFromChart.volume,
+        exchange: quote.exchange || yahooBundle.quoteFromChart.exchange,
+      };
+    }
+  } else if (fredBundle?.barsDaily) {
+    barsDaily = fredBundle.barsDaily;
+    seedDailyBars(HISTORY_DIR, sym.key, barsDaily.ohlcv);
+  } else if (stooqBundle?.barsDaily) {
+    barsDaily = stooqBundle.barsDaily;
+    seedDailyBars(HISTORY_DIR, sym.key, barsDaily.ohlcv);
+  } else {
+    const resolved = await resolveBars(sym, quote);
+    barsDaily = resolved.barsDaily;
+    barsIntraday = resolved.barsIntraday;
+    triedYahoo = triedYahoo || resolved.triedYahoo;
+    errors.push(...resolved.partialErrors);
+    if (!quote.volume && resolved.quoteFromChart?.volume != null) {
+      quote = { ...quote, volume: resolved.quoteFromChart.volume };
+    }
+  }
+
+  const hist = recordQuoteSample(HISTORY_DIR, sym.key, quote);
+  if (hist) {
+    if (!barsDaily?.ohlcv?.length) barsDaily = hist.barsDaily;
+    else if (
+      hist.barsDaily.ohlcv.length > (barsDaily.ohlcv?.length || 0) &&
+      barsDaily.source === 'quote-synthetic'
+    ) {
+      barsDaily = hist.barsDaily;
+    }
+    if (!barsIntraday?.ohlcv?.length && hist.barsIntraday?.ohlcv?.length) {
+      barsIntraday = hist.barsIntraday;
+    }
+  }
+
   quote = {
     ...quote,
     label: sym.label,
     kind: sym.kind,
     yahoo: sym.yahoo,
-    finnhub: sym.finnhub,
+    finnhub: fhList[0] || null,
   };
 
   return {
@@ -327,14 +679,10 @@ function summarizeSource(quoteSources) {
   return [...set].sort().join('+');
 }
 
-const PRIMARY_QUOTE_KEYS = ['SPY', 'QQQ'];
-const INDEX_KEYS = ['SPX', 'VIX'];
-
 function isFreshQuote(q) {
   return Boolean(q && !q.stale && q.price != null);
 }
 
-/** Finalize ok / partial / error — Finnhub SPY/QQQ success must never look like total Yahoo outage. */
 function finalizeStatus(payload, { lastErr, anyTriedFinnhub, anyTriedYahoo }) {
   const freshPrimary = PRIMARY_QUOTE_KEYS.filter((k) => isFreshQuote(payload.symbols[k]));
   const freshAny = Object.keys(payload.symbols).filter((k) => isFreshQuote(payload.symbols[k]));
@@ -343,20 +691,30 @@ function finalizeStatus(payload, { lastErr, anyTriedFinnhub, anyTriedYahoo }) {
   );
 
   const yahooBarsMissing = PRIMARY_QUOTE_KEYS.some(
+    (k) =>
+      isFreshQuote(payload.symbols[k]) &&
+      !(payload.bars[k]?.ohlcv?.length > 1) &&
+      payload.bars[k]?.source === 'quote-synthetic'
+  );
+  const noRealBars = PRIMARY_QUOTE_KEYS.some(
     (k) => isFreshQuote(payload.symbols[k]) && !(payload.bars[k]?.ohlcv?.length > 0)
   );
   const indicesMissing = INDEX_KEYS.filter((k) => !payload.symbols[k]);
   const indicesStaleOnly = INDEX_KEYS.filter((k) => payload.symbols[k]?.stale);
+  const spxProxy = payload.symbols.SPX?.quoteSource === 'spy-proxy';
   const yahooDegraded =
     yahooBarsMissing ||
+    noRealBars ||
     indicesMissing.length > 0 ||
     indicesStaleOnly.length > 0 ||
-    Object.values(payload.fetchErrors).some((e) => /yahoo:/i.test(String(e)));
+    spxProxy ||
+    Object.values(payload.fetchErrors).some((e) => /yahoo/i.test(String(e)));
 
   payload.finnhubOk = finnhubPrimary.length > 0;
-  payload.yahooOk = freshAny.some(
-    (k) => (payload.quoteSources[k] || payload.symbols[k]?.quoteSource) === 'yahoo'
-  ) && !yahooBarsMissing && indicesMissing.length === 0;
+  payload.yahooOk =
+    freshAny.some(
+      (k) => (payload.quoteSources[k] || payload.symbols[k]?.quoteSource) === 'yahoo'
+    ) && !yahooDegraded;
   payload.primaryQuotes = freshPrimary;
   payload.statusLabel =
     finnhubPrimary.length > 0
@@ -367,7 +725,6 @@ function finalizeStatus(payload, { lastErr, anyTriedFinnhub, anyTriedYahoo }) {
           )}`
         : null;
 
-  // Hard failure only when no usable primary quotes (fresh SPY/QQQ)
   if (freshPrimary.length === 0) {
     const classified = classifyFetchError(lastErr || new Error('all symbols failed'), {
       triedFinnhub: anyTriedFinnhub,
@@ -375,24 +732,17 @@ function finalizeStatus(payload, { lastErr, anyTriedFinnhub, anyTriedYahoo }) {
     });
     const hasStale = Object.keys(payload.symbols).length > 0;
     payload.status = 'error';
-    payload.ok = hasStale; // stale-only still barely usable
+    payload.ok = hasStale;
     payload.partial = false;
     payload.error = classified.error;
     payload.errorDetail = classified.errorDetail;
     payload.warning = null;
     payload.warningZh = null;
     payload.messageZh = classified.messageZh;
-    if (!hasStale) {
-      payload.ok = false;
-      log(`  ! ${classified.error}: ${classified.errorDetail}`);
-      log(`  ! ${classified.messageZh}`);
-    } else {
-      log(`  ! no fresh SPY/QQQ; serving stale · ${classified.error}`);
-    }
+    if (!hasStale) payload.ok = false;
     return;
   }
 
-  // Success path: clear any hard-error fields even if Yahoo/index side failed
   payload.error = null;
   payload.errorDetail = null;
 
@@ -400,17 +750,16 @@ function finalizeStatus(payload, { lastErr, anyTriedFinnhub, anyTriedYahoo }) {
     payload.status = 'partial';
     payload.ok = true;
     payload.partial = true;
-    payload.warning = 'yahoo_charts_or_indices_unavailable';
+    payload.warning = 'degraded_yahoo_or_proxy';
     const bits = [];
-    if (yahooBarsMissing) bits.push('K线');
-    if (indicesMissing.length) bits.push(indicesMissing.join('/'));
-    if (indicesStaleOnly.length) bits.push(`${indicesStaleOnly.join('/')}(stale)`);
+    if (spxProxy) bits.push('SPX≈SPY×ratio');
+    if (indicesMissing.length) bits.push(`缺${indicesMissing.join('/')}`);
+    if (yahooBarsMissing || noRealBars) bits.push('K线降级(本地历史/合成)');
     payload.warningZh =
-      `${payload.statusLabel || 'SPY/QQQ'} 报价正常。` +
-      `Yahoo 侧暂不可用（${bits.join('、') || 'charts/SPX/VIX'}）——国内常见 403；` +
-      `可稍后设 HTTPS_PROXY / YAHOO_CHART_BASE，不影响 Finnhub 报价。`;
-    payload.messageZh = payload.warningZh; // UI soft path; not a hard outage
-    log(`  ~ partial: ${payload.statusLabel} ok; Yahoo degraded (${bits.join(',') || 'yes'})`);
+      `${payload.statusLabel || 'SPY/QQQ'} 报价正常并持续刷新。` +
+      `${bits.join('；') || '部分源降级'}。` +
+      `可选 FRED_API_KEY / STOOQ_API_KEY / HTTPS_PROXY 增强 SPX 与长 K 线。`;
+    payload.messageZh = payload.warningZh;
     return;
   }
 
@@ -423,21 +772,24 @@ function finalizeStatus(payload, { lastErr, anyTriedFinnhub, anyTriedYahoo }) {
 }
 
 async function runOnce() {
-  const mode = HAS_FINNHUB
-    ? `Finnhub primary (SPY/QQQ) + Yahoo bars/indices · ${FINNHUB_API_BASE}`
-    : `Yahoo only · ${YAHOO_CHART_BASE}`;
+  loadEnvFiles(ROOT); // pick up .env.local changes without full process restart
+  const hasFh = Boolean(envKey('FINNHUB_API_KEY'));
+  const mode = hasFh
+    ? `Finnhub primary + multi-fallback · poll=${pollMs()}ms`
+    : `Yahoo/multi-fallback · poll=${pollMs()}ms`;
   log(`Fetching US equity pulse (${mode})…`);
-  if (!HAS_FINNHUB) {
-    log(
-      '  tip: set FINNHUB_API_KEY in us-terminal/.env.local (or Cursor Dashboard secret) for CN-friendly quotes'
-    );
-  }
+
+  const prev = readJsonSafe(OUT);
+  const pulseSeq = (prev?.pulseSeq || 0) + 1;
 
   const payload = {
     timestamp: new Date().toISOString(),
-    source: HAS_FINNHUB ? 'finnhub+yahoo' : 'yahoo',
-    chartBase: YAHOO_CHART_BASE,
-    finnhubConfigured: HAS_FINNHUB,
+    fetchedAt: Date.now(),
+    pulseSeq,
+    pollMs: pollMs(),
+    source: hasFh ? 'finnhub+fallback' : 'yahoo+fallback',
+    chartBase: yahooBases()[0],
+    finnhubConfigured: hasFh,
     status: 'ok',
     ok: true,
     partial: false,
@@ -460,14 +812,21 @@ async function runOnce() {
   let lastErr = null;
   let anyTriedFinnhub = false;
   let anyTriedYahoo = false;
+  const ctx = { spyQuote: null };
 
-  for (const sym of SYMBOLS) {
+  // Fetch SPY first so SPX proxy can use it
+  const ordered = [
+    ...SYMBOLS.filter((s) => s.key === 'SPY'),
+    ...SYMBOLS.filter((s) => s.key !== 'SPY'),
+  ];
+
+  for (const sym of ordered) {
     try {
-      const data = await fetchSymbol(sym);
-      // Always stamp quoteSource on the symbol object
+      const data = await fetchSymbol(sym, ctx);
       const quoteSource = data.quote.quoteSource || null;
       payload.symbols[sym.key] = { ...data.quote, quoteSource };
       payload.quoteSources[sym.key] = quoteSource;
+      if (sym.key === 'SPY') ctx.spyQuote = data.quote;
       if (data.barsDaily) payload.bars[sym.key] = data.barsDaily;
       if (data.barsIntraday) payload.barsIntraday[sym.key] = data.barsIntraday;
       anyTriedFinnhub = anyTriedFinnhub || data.triedFinnhub;
@@ -475,13 +834,21 @@ async function runOnce() {
       if (data.partialErrors.length) {
         payload.fetchErrors[sym.key] = data.partialErrors.join(' | ');
       }
+      // Learn SPX/SPY ratio when both real
+      if (
+        sym.key === 'SPX' &&
+        ctx.spyQuote?.price &&
+        data.quote.price &&
+        data.quote.quoteSource !== 'spy-proxy'
+      ) {
+        updateSpxSpyRatio(RATIO_PATH, data.quote.price, ctx.spyQuote.price);
+      }
       const px = data.quote.price;
       const chg = data.quote.changePct;
-      const src = quoteSource || '?';
       log(
-        `  ✓ ${sym.key} [quoteSource=${src}] ${px != null ? px.toFixed(2) : '—'} ` +
+        `  ✓ ${sym.key} [quoteSource=${quoteSource}] ${px != null ? px.toFixed(2) : '—'} ` +
           `(${chg != null ? (chg >= 0 ? '+' : '') + chg.toFixed(2) + '%' : 'n/a'}) · ` +
-          `daily bars=${data.barsDaily?.ohlcv?.length ?? 0}`
+          `bars=${data.barsDaily?.ohlcv?.length ?? 0} (${data.barsDaily?.source || '—'})`
       );
     } catch (err) {
       lastErr = err;
@@ -490,23 +857,40 @@ async function runOnce() {
       payload.fetchErrors[sym.key] = String(err.message || err);
       log(`  ✗ ${sym.key} failed: ${err.message}`);
     }
-    await sleep(180);
+    await sleep(150);
+  }
+
+  // If SPX still missing but SPY ok, force proxy
+  if (!payload.symbols.SPX && ctx.spyQuote) {
+    try {
+      const q = spyProxySpx(ctx.spyQuote);
+      payload.symbols.SPX = {
+        ...q,
+        label: 'S&P 500 Index',
+        kind: 'index',
+        yahoo: '^GSPC',
+        finnhub: null,
+        quoteSource: 'spy-proxy',
+      };
+      payload.quoteSources.SPX = 'spy-proxy';
+      const hist = recordQuoteSample(HISTORY_DIR, 'SPX', q);
+      if (hist?.barsDaily) payload.bars.SPX = hist.barsDaily;
+      else payload.bars.SPX = syntheticBarsFromQuote(q);
+      log(`  ✓ SPX [quoteSource=spy-proxy] ${q.price.toFixed(2)} (ratio=${q.ratio})`);
+    } catch (err) {
+      payload.fetchErrors.SPX = `spy-proxy:${err.message}`;
+    }
   }
 
   payload.source = summarizeSource(payload.quoteSources) || payload.source;
 
-  const prev = readJsonSafe(OUT);
   if (prev?.symbols) {
     let carried = 0;
     for (const sym of SYMBOLS) {
       if (!payload.symbols[sym.key] && prev.symbols[sym.key]) {
         const quoteSource =
           prev.quoteSources?.[sym.key] || prev.symbols[sym.key].quoteSource || null;
-        payload.symbols[sym.key] = {
-          ...prev.symbols[sym.key],
-          stale: true,
-          quoteSource,
-        };
+        payload.symbols[sym.key] = { ...prev.symbols[sym.key], stale: true, quoteSource };
         payload.quoteSources[sym.key] = quoteSource;
         carried++;
       }
@@ -521,11 +905,9 @@ async function runOnce() {
   }
 
   finalizeStatus(payload, { lastErr, anyTriedFinnhub, anyTriedYahoo });
-
   writeJsonAtomic(OUT, payload);
-  const n = Object.keys(payload.symbols).length;
   log(
-    `Wrote ${OUT} (${n} symbols, status=${payload.status}, source=${payload.source}, ok=${payload.ok})`
+    `Wrote ${OUT} (seq=${pulseSeq}, status=${payload.status}, source=${payload.source}, ok=${payload.ok})`
   );
   return payload;
 }
@@ -533,23 +915,38 @@ async function runOnce() {
 const daemon = process.argv.includes('--daemon');
 
 if (daemon) {
-  log(
-    `Daemon mode · poll every ${POLL_MS}ms · finnhub=${HAS_FINNHUB ? 'on' : 'off'} · yahoo=${YAHOO_CHART_BASE} · out=${OUT}`
-  );
-  const tick = () => runOnce().catch((e) => log(`run failed: ${e.message}`));
-  tick();
-  setInterval(tick, POLL_MS);
+  log(`Daemon mode · finnhub=${Boolean(envKey('FINNHUB_API_KEY'))} · out=${OUT}`);
+  let running = false;
+  const tick = async () => {
+    if (running) {
+      log('  skip overlapping tick');
+      return;
+    }
+    running = true;
+    try {
+      await runOnce();
+    } catch (e) {
+      log(`run failed: ${e.message}`);
+    } finally {
+      running = false;
+    }
+  };
+  const loop = async () => {
+    await tick();
+    setTimeout(loop, pollMs());
+  };
+  loop();
 } else {
   runOnce()
     .then((payload) => {
       if (payload.status === 'error' && !payload.primaryQuotes?.length) {
         console.error(
-          '[us-terminal] No SPY/QQQ quotes. Set FINNHUB_API_KEY in .env.local (recommended in CN) or fix Yahoo access. See messageZh / log.'
+          '[us-terminal] No SPY/QQQ quotes. Set FINNHUB_API_KEY in .env.local or fix Yahoo. See log.'
         );
         process.exitCode = 2;
       } else if (payload.status === 'partial') {
         console.log(
-          `[us-terminal] partial ok: ${payload.statusLabel || 'SPY/QQQ'} — Yahoo charts/indices degraded (not a total outage).`
+          `[us-terminal] partial ok: ${payload.statusLabel || 'SPY/QQQ'} seq=${payload.pulseSeq}`
         );
       }
     })

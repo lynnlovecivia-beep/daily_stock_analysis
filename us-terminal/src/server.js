@@ -8,16 +8,17 @@ import express from 'express';
 import http from 'http';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
-import { existsSync } from 'fs';
-import { readJsonSafe } from './lib.js';
+import { existsSync, statSync } from 'fs';
+import { readJsonSafe, loadEnvFiles } from './lib.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, '..');
+loadEnvFiles(ROOT);
+
 const DATA = join(ROOT, 'data', 'us_equity_pulse.json');
 const PUBLIC = join(ROOT, 'public');
 
 const PORT = Number(process.env.PORT || 3847);
-/** Comma-separated loopback hosts. Default covers Windows localhost→::1 vs 127.0.0.1. */
 const HOSTS = String(process.env.HOST || '127.0.0.1,::1')
   .split(',')
   .map((h) => h.trim())
@@ -31,7 +32,25 @@ if (HOSTS.some((h) => h === '0.0.0.0' || h === '::' || h === '*')) {
 }
 
 const app = express();
-app.use(express.static(PUBLIC));
+app.use((req, res, next) => {
+  // Prevent sticky browser cache of API / HTML shell
+  if (req.path.startsWith('/api') || req.path.startsWith('/sse')) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+  }
+  next();
+});
+app.use(
+  express.static(PUBLIC, {
+    etag: false,
+    lastModified: false,
+    setHeaders(res, filePath) {
+      if (filePath.endsWith('.html') || filePath.endsWith('.js')) {
+        res.setHeader('Cache-Control', 'no-store');
+      }
+    },
+  })
+);
 
 function snapshotStatus() {
   const data = readJsonSafe(DATA);
@@ -39,6 +58,9 @@ function snapshotStatus() {
     hasSnapshot: existsSync(DATA) && !!data,
     symbolCount: data?.symbols ? Object.keys(data.symbols).length : 0,
     ok: data?.ok !== false && !!(data?.symbols && Object.keys(data.symbols).length),
+    status: data?.status || null,
+    pulseSeq: data?.pulseSeq || null,
+    fetchedAt: data?.fetchedAt || null,
     error: data?.error || null,
     errorDetail: data?.errorDetail || null,
     timestamp: data?.timestamp || null,
@@ -65,8 +87,8 @@ app.get('/api/status', (_req, res) => {
     snapshot: snapshotStatus(),
     tips: [
       'Open http://127.0.0.1:' + PORT + ' (prefer 127.0.0.1 over localhost on Windows)',
-      'CN: set FINNHUB_API_KEY in .env.local or Cursor Dashboard secret for SPY/QQQ quotes',
-      'Yahoo optional for SPX/VIX/bars: YAHOO_CHART_BASE or HTTPS_PROXY — see README',
+      'CN: FINNHUB_API_KEY in .env.local for SPY/QQQ; SPX may use spy-proxy / FRED / Stooq',
+      'SSE: GET /sse/pulse pushes on snapshot change',
     ],
   });
 });
@@ -101,11 +123,46 @@ app.get('/api/pulse/:symbol', (req, res) => {
   res.json({
     timestamp: data.timestamp,
     source: data.source,
+    pulseSeq: data.pulseSeq,
     symbol: key,
     quote,
     bars: data.bars?.[key] || null,
     barsIntraday: data.barsIntraday?.[key] || null,
   });
+});
+
+/** SSE: push snapshot whenever file mtime / pulseSeq changes. */
+app.get('/sse/pulse', (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  let lastSeq = null;
+  let lastMtime = 0;
+
+  const push = () => {
+    const data = readJsonSafe(DATA);
+    if (!data) {
+      res.write(`event: waiting\ndata: ${JSON.stringify({ error: 'snapshot_missing' })}\n\n`);
+      return;
+    }
+    let mtime = 0;
+    try {
+      mtime = existsSync(DATA) ? statSync(DATA).mtimeMs : 0;
+    } catch {
+      /* ignore */
+    }
+    const seq = data.pulseSeq ?? 0;
+    if (seq === lastSeq && mtime === lastMtime) return;
+    lastSeq = seq;
+    lastMtime = mtime;
+    res.write(`data: ${JSON.stringify(data)}\n\n`);
+  };
+
+  push();
+  const iv = setInterval(push, 1500);
+  req.on('close', () => clearInterval(iv));
 });
 
 function listenOne(host) {
