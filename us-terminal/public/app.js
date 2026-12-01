@@ -11,6 +11,7 @@ const el = {
   chartTitle: document.getElementById('chart-title'),
   chartHint: document.getElementById('chart-hint'),
   barsBody: document.getElementById('bars-body'),
+  banner: document.getElementById('banner'),
 };
 
 function fmt(n, digits = 2) {
@@ -34,8 +35,23 @@ function fmtDate(unixSec) {
   return new Date(unixSec * 1000).toISOString().slice(0, 10);
 }
 
+function showBanner(html) {
+  if (!html) {
+    el.banner.classList.add('hidden');
+    el.banner.innerHTML = '';
+    return;
+  }
+  el.banner.classList.remove('hidden');
+  el.banner.innerHTML = html;
+}
+
 function renderQuotes(symbols) {
   const keys = PRIMARY.filter((k) => symbols[k]);
+  if (!keys.length) {
+    el.quotes.innerHTML =
+      '<article class="quote"><div class="sym"><strong>—</strong></div><div class="px">无报价</div><div class="chg">等待 Yahoo 数据</div></article>';
+    return;
+  }
   el.quotes.innerHTML = keys
     .map((key) => {
       const q = symbols[key];
@@ -96,7 +112,7 @@ function renderChart() {
   ctx.clearRect(0, 0, cssW, cssH);
 
   const bars = state?.bars?.[active]?.ohlcv || [];
-  el.chartTitle.textContent = `${active} · daily close`;
+  el.chartTitle.textContent = `${active || '—'} · daily close`;
   if (!bars.length) {
     el.chartHint.textContent = 'No bars yet.';
     ctx.fillStyle = '#8fa0b8';
@@ -163,21 +179,61 @@ function renderTable() {
     .join('');
 }
 
+function applyPulse(data) {
+  state = data;
+  const keys = Object.keys(data.symbols || {});
+  const ts = data.timestamp ? new Date(data.timestamp).toLocaleString() : '—';
+
+  if (data.ok === false || data.error) {
+    el.statusDot.className = 'dot err';
+    el.statusText.textContent = `${data.error || 'error'} · ${ts}`;
+    showBanner(
+      `<strong>行情不可用 / 降级</strong><br>` +
+        `${data.messageZh || data.errorDetail || data.error || 'Yahoo 拉取失败'}<br>` +
+        `可设 <code>YAHOO_CHART_BASE=https://query2.finance.yahoo.com</code> 或系统 <code>HTTPS_PROXY</code> 后重启；` +
+        `诊断：<code>npm run doctor</code>`
+    );
+  } else if (keys.some((k) => data.symbols[k]?.stale)) {
+    el.statusDot.className = 'dot ok';
+    el.statusText.textContent = `stale · ${data.source || 'yahoo'} · ${ts}`;
+    showBanner(
+      `<strong>部分数据为上一帧（stale）</strong><br>Yahoo 本轮失败，界面仍显示上次成功快照。`
+    );
+  } else {
+    el.statusDot.className = 'dot ok';
+    el.statusText.textContent = `${data.source || 'yahoo'} · ${ts}`;
+    showBanner('');
+  }
+
+  renderQuotes(data.symbols || {});
+  renderTabs();
+  renderChart();
+  renderTable();
+}
+
 async function refresh() {
   try {
     const res = await fetch('/api/pulse', { cache: 'no-store' });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    state = await res.json();
-    el.statusDot.className = 'dot ok';
-    const ts = state.timestamp ? new Date(state.timestamp).toLocaleString() : '—';
-    el.statusText.textContent = `${state.source || 'yahoo'} · ${ts}`;
-    renderQuotes(state.symbols || {});
-    renderTabs();
-    renderChart();
-    renderTable();
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      el.statusDot.className = 'dot err';
+      el.statusText.textContent = body.error || `HTTP ${res.status}`;
+      showBanner(
+        `<strong>没有快照</strong><br>` +
+          `${body.messageZh || body.hint || '请先在本机运行 npm start / start.cmd，并保持窗口开启。'}<br>` +
+          `浏览器若提示 <code>ERR_CONNECTION_REFUSED</code>：服务没起来，不是网页坏了。`
+      );
+      return;
+    }
+    applyPulse(body);
   } catch (err) {
     el.statusDot.className = 'dot err';
-    el.statusText.textContent = `waiting for snapshot (${err.message})`;
+    el.statusText.textContent = `connection failed (${err.message})`;
+    showBanner(
+      `<strong>连不上本机服务</strong><br>` +
+        `这通常表示 <code>npm start</code> / <code>start.cmd</code> 没有在跑，或端口不对。<br>` +
+        `请打开 <code>http://127.0.0.1:3847</code>（Windows 不要只依赖 localhost），并运行 <code>npm run doctor</code>。`
+    );
   }
 }
 

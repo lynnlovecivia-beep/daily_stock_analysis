@@ -12,7 +12,8 @@
     "pulse:daemon": "node src/us-equity-pulse.js --daemon",
     "server": "node src/server.js",
     "start": "node src/start.js",
-    "once": "node src/us-equity-pulse.js && node src/server.js"
+    "once": "node src/us-equity-pulse.js && node src/server.js",
+    "doctor": "node src/doctor.js"
   },
   "dependencies": {
     "express": "^4.21.2"

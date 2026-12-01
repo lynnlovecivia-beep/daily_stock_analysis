@@ -7,6 +7,11 @@
  * Usage:
  *   node src/us-equity-pulse.js            # one-shot
  *   node src/us-equity-pulse.js --daemon   # every POLL_MS (default 60s)
+ *
+ * Env:
+ *   YAHOO_CHART_BASE  default https://query1.finance.yahoo.com
+ *                     try https://query2.finance.yahoo.com if query1 is blocked
+ *   HTTPS_PROXY / HTTP_PROXY  system proxy (Node undici/fetch respects these on recent Node)
  */
 
 import { join, dirname } from 'path';
@@ -21,6 +26,9 @@ const log = mkLogger(LOG);
 
 const POLL_MS = Number(process.env.POLL_MS || 60_000);
 const YAHOO_UA = process.env.YAHOO_UA || 'Mozilla/5.0';
+const YAHOO_CHART_BASE = (
+  process.env.YAHOO_CHART_BASE || 'https://query1.finance.yahoo.com'
+).replace(/\/$/, '');
 
 /** Display key → Yahoo chart symbol */
 const SYMBOLS = [
@@ -30,11 +38,37 @@ const SYMBOLS = [
   { key: 'VIX', yahoo: '^VIX', label: 'Cboe Volatility Index', kind: 'index', optional: true },
 ];
 
+function classifyFetchError(err) {
+  const msg = String(err?.message || err || '');
+  const cause = err?.cause;
+  const code = cause?.code || err?.code || '';
+  if (
+    code === 'ENOTFOUND' ||
+    code === 'ECONNREFUSED' ||
+    code === 'ECONNRESET' ||
+    code === 'ETIMEDOUT' ||
+    code === 'UND_ERR_CONNECT_TIMEOUT' ||
+    /fetch failed|network|timeout|aborted|ENOTFOUND|ECONNREFUSED/i.test(msg)
+  ) {
+    return {
+      error: 'yahoo_unreachable',
+      errorDetail: `${msg}${code ? ` (${code})` : ''}`,
+      messageZh:
+        '无法连接 Yahoo（国内网络常见）。可设系统代理 HTTPS_PROXY，或改 YAHOO_CHART_BASE=https://query2.finance.yahoo.com 后重试。',
+    };
+  }
+  return {
+    error: 'yahoo_fetch_failed',
+    errorDetail: msg,
+    messageZh: 'Yahoo 拉取失败。请查看 data/us-equity-pulse.log。',
+  };
+}
+
 async function fetchChart(yahooSymbol, { range = '1d', interval = '5m' } = {}) {
   const encoded = encodeURIComponent(yahooSymbol);
-  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encoded}?range=${range}&interval=${interval}`;
+  const url = `${YAHOO_CHART_BASE}/v8/finance/chart/${encoded}?range=${range}&interval=${interval}`;
   const res = await fetch(url, {
-    headers: { 'User-Agent': YAHOO_UA },
+    headers: { 'User-Agent': YAHOO_UA, Accept: 'application/json' },
     signal: AbortSignal.timeout(12_000),
   });
   if (!res.ok) throw new Error(`HTTP ${res.status} for ${yahooSymbol}`);
@@ -92,10 +126,8 @@ function barsFromChart(result, interval) {
 }
 
 async function fetchSymbol(sym) {
-  // Intraday quote + 5m bars
   const intraday = await fetchChart(sym.yahoo, { range: '1d', interval: '5m' });
   await sleep(150);
-  // Daily OHLCV for chart (~1y)
   const daily = await fetchChart(sym.yahoo, { range: '1y', interval: '1d' });
 
   const quote = {
@@ -113,15 +145,22 @@ async function fetchSymbol(sym) {
 }
 
 async function runOnce() {
-  log('Fetching US equity pulse (Yahoo)…');
+  log(`Fetching US equity pulse (${YAHOO_CHART_BASE})…`);
   const payload = {
     timestamp: new Date().toISOString(),
     source: 'yahoo',
+    chartBase: YAHOO_CHART_BASE,
+    ok: true,
+    error: null,
+    errorDetail: null,
+    messageZh: null,
     symbols: {},
     bars: {},
     barsIntraday: {},
+    fetchErrors: {},
   };
 
+  let lastErr = null;
   for (const sym of SYMBOLS) {
     try {
       const data = await fetchSymbol(sym);
@@ -136,12 +175,13 @@ async function runOnce() {
           `daily bars=${data.barsDaily.ohlcv.length}`
       );
     } catch (err) {
+      lastErr = err;
+      payload.fetchErrors[sym.key] = String(err.message || err);
       log(`  ✗ ${sym.key} failed: ${err.message}`);
     }
     await sleep(180);
   }
 
-  // Carry last-known-good on failure (stale: true)
   const prev = readJsonSafe(OUT);
   if (prev?.symbols) {
     let carried = 0;
@@ -160,22 +200,45 @@ async function runOnce() {
     if (carried > 0) log(`  recycled ${carried} symbol(s) from previous snapshot`);
   }
 
+  const freshCount = Object.values(payload.symbols).filter((q) => q && !q.stale).length;
+  if (freshCount === 0) {
+    const classified = classifyFetchError(lastErr || new Error('all symbols failed'));
+    payload.ok = Object.keys(payload.symbols).length > 0; // stale-only still usable
+    payload.error = classified.error;
+    payload.errorDetail = classified.errorDetail;
+    payload.messageZh = classified.messageZh;
+    if (Object.keys(payload.symbols).length === 0) {
+      payload.ok = false;
+      log(`  ! ${classified.error}: ${classified.errorDetail}`);
+      log(`  ! ${classified.messageZh}`);
+    } else {
+      log(`  ! no fresh quotes; serving stale snapshot · ${classified.error}`);
+    }
+  }
+
   writeJsonAtomic(OUT, payload);
   const n = Object.keys(payload.symbols).length;
-  log(`Wrote ${OUT} (${n} symbols)`);
+  log(`Wrote ${OUT} (${n} symbols, ok=${payload.ok})`);
   return payload;
 }
 
 const daemon = process.argv.includes('--daemon');
 
 if (daemon) {
-  log(`Daemon mode · poll every ${POLL_MS}ms · out=${OUT}`);
+  log(`Daemon mode · poll every ${POLL_MS}ms · base=${YAHOO_CHART_BASE} · out=${OUT}`);
   const tick = () => runOnce().catch((e) => log(`run failed: ${e.message}`));
   tick();
   setInterval(tick, POLL_MS);
 } else {
-  runOnce().catch((e) => {
-    log(`fatal: ${e.message}`);
-    process.exit(1);
-  });
+  runOnce()
+    .then((payload) => {
+      if (!payload.ok && Object.keys(payload.symbols).length === 0) {
+        console.error('[us-terminal] Yahoo returned no data. See messageZh in snapshot / log.');
+        process.exitCode = 2;
+      }
+    })
+    .catch((e) => {
+      log(`fatal: ${e.message}`);
+      process.exit(1);
+    });
 }
